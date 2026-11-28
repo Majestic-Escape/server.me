@@ -2,6 +2,7 @@
 const axios = require("axios");
 const { sendEmail } = require("./sendEmail");
 require("dotenv").config();
+const { isUndeliverable, skipUndeliverable } = require("./sendEmail");
 
 // Configuration constants
 const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
@@ -11,6 +12,7 @@ const DEFAULT_SENDER = {
 };
 
 async function sendWelcomeMail(recipientEmail, firstName) {
+  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
   // Prepare the request payload for Brevo API
   const offer = process.env.HOST_COMMISSION_OFFER.trim() === "true";
   let requestPayload;

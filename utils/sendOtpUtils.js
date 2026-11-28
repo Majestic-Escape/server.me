@@ -1,5 +1,6 @@
 // emailUtils.js
 const brevo = require("@sendinblue/client"); // Assuming Brevo SDK
+const { isUndeliverable, skipUndeliverable } = require("./sendEmail");
 
 const brevoClient = new brevo.TransactionalEmailsApi();
 brevoClient.setApiKey(
@@ -12,6 +13,7 @@ exports.generateOtp = () => {
 };
 
 exports.sendGuestLoginOtpEmail = async (email, name, otp) => {
+  if (isUndeliverable(email)) return skipUndeliverable(email);
   const emailData = {
     to: [{ email, name }],
     sender: { email: "notify@majesticescape.in", name: "Majestic Escape" },

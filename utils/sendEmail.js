@@ -8,6 +8,17 @@ const DEFAULT_SENDER = {
   email: process.env.EMAIL_SENDER_ADDRESS || "notify@majesticescape.in",
 };
 
+// Reserved names (RFC 2606/6761) can never receive mail. Staging and tests use them and share
+// the production Brevo key, so sending would only burn the daily quota (it ran out on 2026-11-28).
+const RESERVED_DOMAIN = /(^|\.)(invalid|test|example|localhost)$|^example\.(com|net|org)$/i;
+function isUndeliverable(email) {
+  return RESERVED_DOMAIN.test(String(email || "").split("@").pop().trim());
+}
+function skipUndeliverable(recipientEmail) {
+  console.log("Email skipped, reserved test domain:", { recipient: recipientEmail });
+  return { skipped: true, recipientEmail };
+}
+
 async function sendEmail(recipientEmail, templateId, params, attachments = []) {
   // Test seam (never set in a deployment): record instead of sending.
   if (process.env.EMAIL_DISABLED === "1") {
@@ -15,6 +26,7 @@ async function sendEmail(recipientEmail, templateId, params, attachments = []) {
     sendEmail.sent.push({ recipientEmail, templateId: Number(templateId), attachments: attachments.length, params });
     return { skipped: true, recipientEmail, templateId };
   }
+  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
   // Prepare the request payload for Brevo API
   const requestPayload = {
     sender: DEFAULT_SENDER,
@@ -135,6 +147,7 @@ async function sendHostNotification(recipientEmail, firstName, message, opts = {
     sendEmail.sent.push({ recipientEmail, templateId: null, kind: "notification", subject, params: { firstName, message }, html: notificationHtml(view) });
     return { skipped: true, recipientEmail, kind: "notification" };
   }
+  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
   try {
     const response = await axios.post(
       BREVO_API_URL,
@@ -169,6 +182,8 @@ async function sendHostNotification(recipientEmail, firstName, message, opts = {
 }
 
 module.exports = {
+  isUndeliverable,
+  skipUndeliverable,
   sendEmail,
   sendHostNotification,
   // exported for tests

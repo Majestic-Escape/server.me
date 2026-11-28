@@ -1,6 +1,7 @@
 // utils/otpUtils.js
 const axios = require("axios");
 require("dotenv").config();
+const { isUndeliverable, skipUndeliverable } = require("./sendEmail");
 
 // Configuration constants
 const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
@@ -17,6 +18,7 @@ const DEFAULT_SENDER = {
  * @returns {Promise} API response
  */
 async function sendOTPEmail(recipientEmail, firstName, otp) {
+  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
   // Prepare the request payload for Brevo API
   const requestPayload = {
     sender: DEFAULT_SENDER,

@@ -327,11 +327,12 @@ test("pause between the release's delete and its reclaim: the import's Booking e
   console.log(`[gap between delete and reclaim] ${JSON.stringify(gap)}`);
   assert.strictEqual(held.length, 1, "the importer's night claim was held back");
   const [imp] = await imports(x);
-  // Characterises the window that remains: no row, so dated search offers the night;
-  // check-dates and checkout read the import's Booking and refuse it (no double sale).
+  // The window: no row. Dated search applies checkout's import rule (inventory.listingsWithImports), so it does not
+  // offer the night either; check-dates and checkout read the import's Booking and refuse it. Before 2026-11-29 search
+  // offered it here (tests/batch-s/dated-search-import-window.test.js).
   assert.deepStrictEqual(
     [gap.deleted, gap.offered, gap.taken, gap.owner, gap.checkout, gap.ownerAfterCheckout],
-    [1, true, true, null, 409, null],
+    [1, false, true, null, 409, null],
   );
   // The release's re-check then gives the night to the import, before the importer's own claim runs.
   assert.strictEqual(await owner(x, d), String(imp._id), "the release's re-check reclaimed N for the import");

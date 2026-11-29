@@ -128,6 +128,14 @@ async function reserveNights({ propertyId, nights, bookingId, kind = "booking", 
 // the Majestic booking back) does not stop this booking from being kept or
 // moved. A genuine import, or a possible echo of any other booking, still
 // blocks; a booking being created has no link yet.
+// The live imports covering any night from `first` to `last` (UTC-midnight ms, inclusive).
+const importsCovering = (first, last) => ({
+  source: { $in: ["ical", "ical_parked"] },
+  status: { $nin: ["cancelled", "rejected"] },
+  checkIn: { $lt: new Date(last + DAY_MS) },
+  checkOut: { $gte: new Date(first + DAY_MS) },
+});
+
 async function importedOverlap(propertyId, nights, bookingId) {
   if (!nights.length) return null;
   const pid = new mongoose.Types.ObjectId(String(propertyId));
@@ -136,10 +144,7 @@ async function importedOverlap(propertyId, nights, bookingId) {
   const rows = await Booking.find({
     propertyId: pid,
     _id: { $ne: bookingId },
-    source: { $in: ["ical", "ical_parked"] },
-    status: { $nin: ["cancelled", "rejected"] },
-    checkIn: { $lt: new Date(last + DAY_MS) },
-    checkOut: { $gte: new Date(first + DAY_MS) },
+    ...importsCovering(first, last),
   })
     .select("_id external.echo.suspect external.conflict.withBookingIds")
     .lean();
@@ -150,6 +155,21 @@ async function importedOverlap(propertyId, nights, bookingId) {
     return !!(ext.echo && ext.echo.suspect) && linked.some((id) => String(id) === own);
   };
   return rows.find((r) => !mirrorsThisBooking(r)) || null;
+}
+
+// Dated search's half of importedOverlap: which of `propertyIds` a live import
+// blocks on any night in [nightFrom, nightTo). Checkout refuses those nights
+// (reserveNights → importedOverlap) even when the import owns no ledger row:
+// a night it shares with a host block, or an importer that stopped between
+// saving the booking and claiming its nights. No booking is being created, so
+// the echo exception does not apply. Uses the (propertyId, checkIn, checkOut) index.
+async function listingsWithImports(propertyIds, nightFrom, nightTo, { maxTimeMS } = {}) {
+  if (!propertyIds.length || !(nightTo > nightFrom)) return [];
+  const q = Booking.distinct("propertyId", {
+    propertyId: { $in: propertyIds.map((id) => new mongoose.Types.ObjectId(String(id))) },
+    ...importsCovering(nightFrom.getTime(), nightTo.getTime() - DAY_MS),
+  });
+  return maxTimeMS ? q.maxTimeMS(maxTimeMS) : q;
 }
 
 // Rows for an iCal import may legitimately collide with local bookings (the
@@ -345,4 +365,5 @@ module.exports = {
   securePermanent,
   isDuplicateKeyError,
   importedOverlap,
+  listingsWithImports,
 };

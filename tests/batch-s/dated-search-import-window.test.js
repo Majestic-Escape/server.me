@@ -209,3 +209,100 @@ test("undated search is unchanged: imports do not hide a listing without dates, 
   if (cacheOf(res).browser) assert.deepStrictEqual(cacheOf(res), { browser: BROWSER_DIRECTIVE, cdn: CDN_DIRECTIVE }, "undated keeps the catalogue cache headers");
   assert.notStrictEqual(cacheOf(dated).cdn, CDN_DIRECTIVE, "a dated search is never edge-cached");
 });
+
+// --- stays checkout cannot verify (prebook.unverifiedListings) ---------------------------------------------------
+// Found on hosted staging 2026-11-29: an importer that stopped during a calendar's FIRST sync leaves a connection
+// never read successfully; checkout refuses its stays (409 AVAILABILITY_UNVERIFIED) while search offered them.
+async function datedSearch(d, n = 1) {
+  const s = await H.api("GET", `/properties/search-properties?from=${S.day(d)}&to=${S.day(d + n)}&limit=50`);
+  assert.strictEqual(s.status, 200, JSON.stringify(s.body).slice(0, 200));
+  return s.body;
+}
+async function checkoutStatus(x, d, n = 1) {
+  const guest = await H.makeUser();
+  const co = await H.api("POST", "/booking", { token: H.userToken(guest), body: H.bookingBody(x.listing, { checkIn: S.day(d), checkOut: S.day(d + n) }) });
+  return { status: co.status, code: co.body && co.body.code };
+}
+const listed = (body, x) => (body.data || []).some((l) => String(l._id) === String(x.listing._id));
+const named = (body, x) => ((body.search && body.search.unverified) || []).includes(String(x.listing._id));
+
+test("calendar never read (the importer stopped during the first sync): not offered, named as unverified, checkout refuses; once read, free everywhere", async () => {
+  const x = await setup();
+  const p = `/win-${++seq}.ics`;
+  ota.events(p, [ev("FIRST", 400, 402)]);
+  const real = ledger.claimNights;
+  ledger.claimNights = async () => { throw new Error("simulated stop during the first sync"); };
+  let conn;
+  try {
+    conn = await H.api("POST", `/calendarSync/properties/${x.listing._id}/connections`, { token: x.hostToken, body: { channel: "AIRBNB", url: ota.url(p) } });
+    await H.sleep(300); // the first sync runs on after the inline wait
+  } finally {
+    ledger.claimNights = real;
+  }
+  assert.strictEqual(conn.status, 201, JSON.stringify(conn.body));
+  const CalendarConn = require("../../models/ExternalCalendar");
+  const c = await CalendarConn.findById(conn.body.id).lean();
+  assert.strictEqual(c.sync.lastSuccessAt || null, null, "never read successfully");
+  const body = await datedSearch(405); // a night no import covers
+  assert.deepStrictEqual([listed(body, x), named(body, x)], [false, true], "not offered; named in search.unverified");
+  assert.deepStrictEqual(await checkoutStatus(x, 405), { status: 409, code: "AVAILABILITY_UNVERIFIED" }, "checkout cannot verify either");
+  assert.strictEqual(await checkDatesTaken(x, 405), false, "check-dates shows the night (the booking step explains)");
+  // the calendar is read: the stay comes back everywhere
+  assert.strictEqual((await engine.syncConnection(conn.body.id, { force: true })).ok, true);
+  const again = await datedSearch(405);
+  assert.deepStrictEqual([listed(again, x), named(again, x)], [true, false]);
+  agreeFree(await sources(x, 406), "after the calendar is read");
+  agreeTaken(await sources(x, 400), "the import's own night: an incremental read leaves it unclaimed and the rule still blocks it");
+});
+
+test("broken calendar (failing repeatedly): not offered and named as unverified; checkout refuses; a healthy listing nearby is unaffected", async () => {
+  const x = await setup();
+  const ok = await setup();
+  const c = await connect(x, []);
+  await engine.syncConnection(c.id, { force: true });
+  const healthy = await connect(ok, []);
+  await engine.syncConnection(healthy.id, { force: true });
+  ota.set(c.path, { status: 500, body: "down" });
+  const CalendarConn = require("../../models/ExternalCalendar");
+  for (let i = 0; i < 5; i++) {
+    await CalendarConn.updateOne({ _id: c.id }, { $set: { "sync.leaseUntil": null } });
+    await engine.syncConnection(c.id, { force: true });
+  }
+  // the last good read was a while ago, as it is in life after five backed-off failures
+  await CalendarConn.updateOne({ _id: c.id }, { $set: { "sync.lastSuccessAt": new Date(Date.now() - 20 * 60_000), "sync.lastAttemptAt": new Date(Date.now() - 5 * 60_000) } });
+  const body = await datedSearch(410);
+  assert.deepStrictEqual([listed(body, x), named(body, x)], [false, true], "broken: not offered, named");
+  assert.deepStrictEqual([listed(body, ok), named(body, ok)], [true, false], "the healthy listing is offered as before");
+  assert.deepStrictEqual(await checkoutStatus(x, 410), { status: 409, code: "AVAILABILITY_UNVERIFIED" });
+});
+
+test("a stay past the import horizon (730 days) is unverified for a connected listing and bookable as before for one without calendars", async () => {
+  const x = await setup();
+  const plain = await setup();
+  const c = await connect(x, []);
+  await engine.syncConnection(c.id, { force: true });
+  const body = await datedSearch(735);
+  assert.deepStrictEqual([listed(body, x), named(body, x)], [false, true], "connected: unverified");
+  assert.deepStrictEqual([listed(body, plain), named(body, plain)], [true, false], "no calendars: unaffected");
+  const co = await checkoutStatus(x, 735);
+  assert.strictEqual(co.status, 409, JSON.stringify(co));
+});
+
+test("sync paused by ops: connected listings are unverified in dated search until it is resumed", async () => {
+  const x = await setup();
+  const c = await connect(x, []);
+  await engine.syncConnection(c.id, { force: true });
+  const OpsFlag = require("../../models/OpsFlag");
+  const flags = require("../../services/calendarSync/flags");
+  await OpsFlag.updateOne({ _id: flags.SYNC_PAUSED }, { $set: { enabled: true } }, { upsert: true });
+  flags.resetCache();
+  try {
+    const body = await datedSearch(420);
+    assert.deepStrictEqual([listed(body, x), named(body, x)], [false, true]);
+  } finally {
+    await OpsFlag.updateOne({ _id: flags.SYNC_PAUSED }, { $set: { enabled: false } });
+    flags.resetCache();
+  }
+  const body = await datedSearch(420);
+  assert.deepStrictEqual([listed(body, x), named(body, x)], [true, false], "resumed: offered again");
+});

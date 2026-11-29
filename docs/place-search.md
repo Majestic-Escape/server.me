@@ -164,6 +164,20 @@ answer is `503 { success: false, code: "AVAILABILITY_UNVERIFIED" }` with no
 listings: a dated search never returns a list it could not check. A search
 without dates reads no availability and is unchanged.
 
+Stays whose checkout could not verify the dates now are left out of a dated
+search too and named in `search.unverified` (listing ids, in the order they
+would have been shown; `[]` when none), so a client can say "couldn't check
+availability" instead of "booked" (`prebook.unverifiedListings`, from stored
+state, no fetch): a connected calendar never read successfully (a first sync
+that failed or stopped) or BROKEN (failing repeatedly), calendar sync paused
+by ops, or a stay ending past the 730-day import horizon. Checkout refuses
+those with 409 `AVAILABILITY_UNVERIFIED` / `BEYOND_SYNC_HORIZON`. A calendar
+that is only old (our scheduler stalled) or failed once is trusted: checkout's
+own re-fetch decides, and hiding every connected stay whenever the scheduler
+stalls would be an outage. Found on hosted staging 2026-11-29: an importer
+that stopped during a calendar's first sync left its stay offered in search
+while checkout refused it.
+
 `GET /places/index` — the site's suggestion index: `{ version, labels,
 rows: [id, name, type, labelIndex, "alias|…", stays, populationK] }`
 (states, districts, talukas, Goa places, 50k+ cities, curated destinations,
@@ -182,7 +196,7 @@ count only the stays inside, so a card said 0 while its page listed 13.
 | Read | DB operations | Notes |
 |---|---|---|
 | search, no dates | 2 (aggregate, card find) | edge-cached 5 min, tag `listings` |
-| search with dates | 4 (bookingnights distinct in parallel with the aggregate, then the imports distinct on the open listings by the `{propertyId, checkIn, checkOut}` index, card find) | `no-store` as before; 503 `AVAILABILITY_UNVERIFIED` when an availability read fails |
+| search with dates | 5 in 3 round trips: bookingnights distinct ‖ aggregate, then imports distinct (`{propertyId, checkIn, checkOut}` index) ‖ connected calendars of the open listings, then card find | `no-store` as before; 503 `AVAILABILITY_UNVERIFIED` when an availability read fails |
 | page past the end | ≤ 2 (no card find) | |
 | `places/index`, `countstays` | 1 | edge-cached 5 min, tag `listings` |
 

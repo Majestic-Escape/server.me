@@ -28,6 +28,7 @@ const relatedStays = require("../services/relatedStays");
 // notifications and the authoritative night ledger for date searches.
 const BookingNight = require("../models/BookingNight");
 const inventory = require("../services/inventory");
+const prebook = require("../services/calendarSync/prebook");
 // A dated search's availability reads stop here and answer AVAILABILITY_UNVERIFIED.
 const AVAILABILITY_MAX_MS = Number(process.env.SEARCH_AVAILABILITY_MAX_MS) || 2000;
 const { catalogueCache } = require("../utils/httpCache");
@@ -122,13 +123,20 @@ exports.getCustomSearch = async (req, res) => {
     const inv = placeSearch.classifyAll(facets ? facets.inv : []);
     const openIds = new Set((facets ? facets.open : []).map((d) => String(d._id)));
     let booked = new Set();
+    // Stays whose checkout could not verify the dates now (prebook.unverifiedListings): not offered, and named.
+    let unverified = new Set();
     if (dated) {
       try {
         const held = await ledger;
         if (held.err) throw held.err;
         booked = new Set(held.ids.map(String));
         const unclaimed = [...openIds].filter((id) => !booked.has(id));
-        for (const id of await inventory.listingsWithImports(unclaimed, params.nightFrom, params.nightTo, { maxTimeMS: AVAILABILITY_MAX_MS })) booked.add(String(id));
+        const [imported, unchecked] = await Promise.all([
+          inventory.listingsWithImports(unclaimed, params.nightFrom, params.nightTo, { maxTimeMS: AVAILABILITY_MAX_MS }),
+          prebook.unverifiedListings(unclaimed, { checkOut: params.nightTo, maxTimeMS: AVAILABILITY_MAX_MS }),
+        ]);
+        for (const id of imported) booked.add(String(id));
+        unverified = new Set([...unchecked].filter((id) => !booked.has(id)));
       } catch (err) {
         // Never a list that looks checked: the caller learns availability is unknown.
         console.error("Search availability check failed:", err && err.message);
@@ -139,7 +147,10 @@ exports.getCustomSearch = async (req, res) => {
     let counts = null;
     const stays = (id) => (counts || (counts = placeSearch.countPlaces(inv, live))).get(id) || 0;
     const scope = placeSearch.resolveScope({ placeId: params.placeId, point: params.point, location: params.location, explicitType: !!params.filter.propertyType }, { live, stays, inv });
-    const { rows, search } = placeSearch.plan(scope, { inv, openIds, booked });
+    const { rows, search } = placeSearch.plan(scope, { inv, openIds, booked: unverified.size ? new Set([...booked, ...unverified]) : booked });
+    // A dated search names the stays it would have shown but could not check, so a client can say "couldn't check
+    // availability" rather than "booked" (and never offers them: checkout would refuse AVAILABILITY_UNVERIFIED).
+    if (dated) search.unverified = unverified.size ? placeSearch.plan(scope, { inv, openIds, booked }).rows.map((r) => r.id).filter((id) => unverified.has(id)) : [];
     search.query = params.location || null;
 
     const paging = pageParams(req.query, 16);

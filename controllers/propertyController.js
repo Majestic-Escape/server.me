@@ -27,6 +27,9 @@ const relatedStays = require("../services/relatedStays");
 // Batch P — public catalogue: card projection, edge-cache policy, change
 // notifications and the authoritative night ledger for date searches.
 const BookingNight = require("../models/BookingNight");
+const inventory = require("../services/inventory");
+// A dated search's availability reads stop here and answer AVAILABILITY_UNVERIFIED.
+const AVAILABILITY_MAX_MS = Number(process.env.SEARCH_AVAILABILITY_MAX_MS) || 2000;
 const { catalogueCache } = require("../utils/httpCache");
 const { CARD_PROJECTION, CARD_MASK_CONTEXT, publicListingFilter, isPublicListing, pageParams } = require("../utils/listingProjection");
 const { checkListingWrite, refusePublicText, LISTING_TEXT_SELECT, checkListingImages, refuseImages } = require("../utils/publicTextPolicy");
@@ -86,18 +89,22 @@ exports.getCustomSearch = async (req, res) => {
     // with bookings, which the listing tags do not cover.
     if (!catalogueCache(req, res, { cacheable: !(params.from && params.to) })) return;
 
-    // Authoritative availability (Batch S night ledger): a listing is
-    // unavailable when any of the requested nights is held — by a paid or
-    // still-valid unpaid booking, a host block or an iCal import. Expired
-    // holds and cancelled bookings hold no nights.
-    let booked = new Set();
-    if (params.nightFrom && params.nightTo && params.nightTo > params.nightFrom) {
-      const ids = await BookingNight.distinct("propertyId", {
-        date: { $gte: params.nightFrom, $lt: params.nightTo },
-        $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
-      });
-      booked = new Set(ids.map(String));
-    }
+    // Authoritative availability, the rules checkout applies: a listing is
+    // unavailable when any of the requested nights is held in the night
+    // ledger (a paid or still-valid unpaid booking, a host block, an iCal
+    // import), or is covered by a live iCal import that owns no row there
+    // (inventory.listingsWithImports). Expired holds and cancelled bookings
+    // hold no nights. Read in parallel with the listings below; settled
+    // either way so a failure is reported, never left unhandled.
+    const dated = !!(params.nightFrom && params.nightTo && params.nightTo > params.nightFrom);
+    const ledger = dated
+      ? BookingNight.distinct("propertyId", {
+          date: { $gte: params.nightFrom, $lt: params.nightTo },
+          $or: [{ expiresAt: null }, { expiresAt: { $gt: new Date() } }],
+        })
+          .maxTimeMS(AVAILABILITY_MAX_MS)
+          .then((ids) => ({ ids }), (err) => ({ err }))
+      : null;
 
     // One aggregate: every active listing's location (to place it, to know
     // whether a place has stays at all and to find the nearest ones) and the
@@ -114,6 +121,20 @@ exports.getCustomSearch = async (req, res) => {
     ]);
     const inv = placeSearch.classifyAll(facets ? facets.inv : []);
     const openIds = new Set((facets ? facets.open : []).map((d) => String(d._id)));
+    let booked = new Set();
+    if (dated) {
+      try {
+        const held = await ledger;
+        if (held.err) throw held.err;
+        booked = new Set(held.ids.map(String));
+        const unclaimed = [...openIds].filter((id) => !booked.has(id));
+        for (const id of await inventory.listingsWithImports(unclaimed, params.nightFrom, params.nightTo, { maxTimeMS: AVAILABILITY_MAX_MS })) booked.add(String(id));
+      } catch (err) {
+        // Never a list that looks checked: the caller learns availability is unknown.
+        console.error("Search availability check failed:", err && err.message);
+        return res.status(503).json({ success: false, code: "AVAILABILITY_UNVERIFIED", message: "We couldn't check availability for these dates right now. Please try again in a moment." });
+      }
+    }
     const live = placeSearch.livePlaces(inv);
     let counts = null;
     const stays = (id) => (counts || (counts = placeSearch.countPlaces(inv, live))).get(id) || 0;

@@ -21,11 +21,13 @@ Reproduced on hosted staging on 2026-11-28: a host blocked a night, an imported 
 
 `services/calendarSync/ledger.js`: `releaseAll` / `releaseOutside` go through it; `claimNights` takes over a permanent row whose owner is cancelled or rejected (or an import that no longer covers the night), never a live local owner (a block or booking being written); an import cancelled while its own claim ran releases its nights. `secureHold` and the full-pass clean-up also go through `releaseNights`.
 
-## Remaining windows (not closed here)
+## Remaining windows
 
-- An import caught between its own two writes (Booking written, nights not yet claimed) while a release deletes the row: dated search can offer the night for milliseconds; check-dates and checkout already refuse it (no double sale). The same milliseconds exist today for every brand-new import on a free night; closing them means the importer claiming nights before writing the Booking (a separate change).
-- A sync that dies between those two writes leaves the night free until the next full pass (pre-existing importer behaviour).
-- A night shared by an import and an unpaid hold that later expires (only after a displacement race) shows free until the next claim or full pass; the detector reports it as `expired_hold_row`.
+Closed for dated search since 2026-11-29 (docs/place-search.md, "Dated availability"): search now also leaves out a listing whose nights a live import covers without a ledger row, the rule checkout applies, so the three cases below no longer show a night as free in search. The ledger itself still lacks the row until the next claim or full pass, which the detector keeps reporting.
+
+- An import caught between its own two writes (Booking written, nights not yet claimed) while a release deletes the row. Check-dates and checkout always refused it; search now does too.
+- A sync that dies between those two writes: the row appears at the next full pass; until then search, check-dates and checkout all say taken.
+- A night shared by an import and an unpaid hold that later expires (only after a displacement race): same, all three say taken; the detector reports it as `expired_hold_row`.
 
 ## Rollout
 

@@ -149,6 +149,21 @@ mobile `a,b`), `minPrice` / `maxPrice` apply independently. Dates:
 midnight — older site builds sent the browser's local midnight, i.e. the
 previous UTC day in India, and checked the wrong nights.
 
+Dated availability (`from` < `to`) applies checkout's rules: a listing is
+left out when any night in `[from, to)` has a row in the night ledger (a paid
+or unexpired unpaid booking, a host block, an import), or is covered by a
+live iCal import that owns no ledger row (`inventory.listingsWithImports`,
+the same test as `importedOverlap` at checkout). The second case is the
+importer's window: SyncGuard saves an imported booking, then claims its
+nights; an importer that stops between the two left the nights offered in
+search until the next full pass while check-dates and checkout refused them
+(tests/batch-s/dated-search-import-window.test.js). A check-out day is never
+a night, so back-to-back stays stay bookable. If either availability read
+fails or takes longer than `SEARCH_AVAILABILITY_MAX_MS` (default 2000), the
+answer is `503 { success: false, code: "AVAILABILITY_UNVERIFIED" }` with no
+listings: a dated search never returns a list it could not check. A search
+without dates reads no availability and is unchanged.
+
 `GET /places/index` — the site's suggestion index: `{ version, labels,
 rows: [id, name, type, labelIndex, "alias|…", stays, populationK] }`
 (states, districts, talukas, Goa places, 50k+ cities, curated destinations,
@@ -167,7 +182,7 @@ count only the stays inside, so a card said 0 while its page listed 13.
 | Read | DB operations | Notes |
 |---|---|---|
 | search, no dates | 2 (aggregate, card find) | edge-cached 5 min, tag `listings` |
-| search with dates | 3 (bookingnights distinct, aggregate, card find) | `no-store` as before |
+| search with dates | 4 (bookingnights distinct in parallel with the aggregate, then the imports distinct on the open listings by the `{propertyId, checkIn, checkOut}` index, card find) | `no-store` as before; 503 `AVAILABILITY_UNVERIFIED` when an availability read fails |
 | page past the end | ≤ 2 (no card find) | |
 | `places/index`, `countstays` | 1 | edge-cached 5 min, tag `listings` |
 

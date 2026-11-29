@@ -504,7 +504,7 @@ test("routes: status is the host's own stage (indexed, status-only); admin docum
 });
 
 // ---------------------------------------------------------------------------
-test("cost: front/dynamic ≤ 2 ops, search ≤ 3, countstays ≤ 1, detail ≤ 2; payload for 16 cards is small; heavy modules load lazily and work on first use", async () => {
+test("cost: front/dynamic ≤ 2 ops, search with dates ≤ 5, countstays ≤ 1, detail ≤ 2; payload for 16 cards is small; heavy modules load lazily and work on first use", async () => {
   await ListingProperty().deleteMany({ host: { $in: [H._id, O._id] } });
   for (let i = 0; i < 16; i++) {
     const L = await h.makeListing(H, { title: `Weight ${i}`, description: "x".repeat(400), photos: Array.from({ length: 6 }, (_, j) => `https://majestic-escape-host-properties.blr1.digitaloceanspaces.com/listings/${H._id}/${i}-${j}.jpg`), amenities: ["wifi", "pool", "ac"], address: { city: "Weigh", state: "Goa" } });
@@ -522,7 +522,8 @@ test("cost: front/dynamic ≤ 2 ops, search ≤ 3, countstays ≤ 1, detail ≤ 
   await raw("/properties/search-properties?location=Weigh&from=2027-05-01&to=2027-05-03");
   const searchOps = stopCounting();
   console.log(`[cost] search with dates: ${searchOps.length} ops → ${searchOps.join(", ")}`);
-  assert.ok(searchOps.length <= 3, searchOps.join(", "));
+  // with dates: ledger || listings, then live imports || connected-calendar trust on the open listings (checkout's rules), cards
+  assert.ok(searchOps.length <= 5, searchOps.join(", "));
 
   startCounting();
   await raw("/properties/countstays?city=Weigh,Panaji");

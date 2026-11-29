@@ -28,6 +28,7 @@
 const ExternalCalendar = require("../../models/ExternalCalendar");
 const engine = require("./engine");
 const flags = require("./flags");
+const health = require("./health");
 const journal = require("./journal");
 const { pool, sleep } = require("./util");
 
@@ -106,4 +107,29 @@ async function ensureVerified(propertyId, { context = "prebook", now = new Date(
   return { ok: true, connections: conns.length, refreshed: stale.length };
 }
 
-module.exports = { ensureVerified, commitFreshMs, HORIZON_DAYS };
+// Dated search's side of ensureVerified, from stored state only (no fetch, a
+// search never waits for an OTA): the listings among `propertyIds` whose
+// checkout cannot be expected to verify — sync paused by ops, a stay ending
+// past the import horizon, or a connected calendar whose bookings are not
+// known: never read successfully (a first sync that failed or stopped), or
+// BROKEN (health.inbound: failing repeatedly). A calendar that was read and
+// is only old (STALE: our own scheduler stalled) or failed once (DEGRADED) is
+// trusted: checkout's own re-fetch decides, and hiding every connected stay
+// whenever the scheduler stalls would be an outage. Returns a Set of ids.
+async function unverifiedListings(propertyIds, { checkOut = null, now = new Date(), maxTimeMS } = {}) {
+  if (!propertyIds.length) return new Set();
+  const q = ExternalCalendar.find({ propertyId: { $in: propertyIds }, ...engine.ACTIVE_CONNECTION })
+    .select("propertyId status lastFetched sync.lastAttemptAt sync.lastSuccessAt sync.consecutiveFailures sync.lastErrorCode sync.anomaly sync.warnings")
+    .lean();
+  const conns = await (maxTimeMS ? q.maxTimeMS(maxTimeMS) : q);
+  if (!conns.length) return new Set();
+  const lastNight = checkOut ? Math.floor(new Date(checkOut).getTime() / DAY) - 1 : null;
+  const beyond = lastNight !== null && lastNight > Math.floor(now.getTime() / DAY) + HORIZON_DAYS - 1;
+  const paused = await flags.syncPaused();
+  const unknown = (c) => !(c.sync && c.sync.lastSuccessAt) || health.inbound(c, {}, now).state === "BROKEN";
+  const out = new Set();
+  for (const c of conns) if (paused || beyond || unknown(c)) out.add(String(c.propertyId));
+  return out;
+}
+
+module.exports = { ensureVerified, unverifiedListings, commitFreshMs, HORIZON_DAYS };

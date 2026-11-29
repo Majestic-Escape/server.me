@@ -149,6 +149,35 @@ mobile `a,b`), `minPrice` / `maxPrice` apply independently. Dates:
 midnight — older site builds sent the browser's local midnight, i.e. the
 previous UTC day in India, and checked the wrong nights.
 
+Dated availability (`from` < `to`) applies checkout's rules: a listing is
+left out when any night in `[from, to)` has a row in the night ledger (a paid
+or unexpired unpaid booking, a host block, an import), or is covered by a
+live iCal import that owns no ledger row (`inventory.listingsWithImports`,
+the same test as `importedOverlap` at checkout). The second case is the
+importer's window: SyncGuard saves an imported booking, then claims its
+nights; an importer that stops between the two left the nights offered in
+search until the next full pass while check-dates and checkout refused them
+(tests/batch-s/dated-search-import-window.test.js). A check-out day is never
+a night, so back-to-back stays stay bookable. If either availability read
+fails or takes longer than `SEARCH_AVAILABILITY_MAX_MS` (default 2000), the
+answer is `503 { success: false, code: "AVAILABILITY_UNVERIFIED" }` with no
+listings: a dated search never returns a list it could not check. A search
+without dates reads no availability and is unchanged.
+
+Stays whose checkout could not verify the dates now are left out of a dated
+search too and named in `search.unverified` (listing ids, in the order they
+would have been shown; `[]` when none), so a client can say "couldn't check
+availability" instead of "booked" (`prebook.unverifiedListings`, from stored
+state, no fetch): a connected calendar never read successfully (a first sync
+that failed or stopped) or BROKEN (failing repeatedly), calendar sync paused
+by ops, or a stay ending past the 730-day import horizon. Checkout refuses
+those with 409 `AVAILABILITY_UNVERIFIED` / `BEYOND_SYNC_HORIZON`. A calendar
+that is only old (our scheduler stalled) or failed once is trusted: checkout's
+own re-fetch decides, and hiding every connected stay whenever the scheduler
+stalls would be an outage. Found on hosted staging 2026-11-29: an importer
+that stopped during a calendar's first sync left its stay offered in search
+while checkout refused it.
+
 `GET /places/index` — the site's suggestion index: `{ version, labels,
 rows: [id, name, type, labelIndex, "alias|…", stays, populationK] }`
 (states, districts, talukas, Goa places, 50k+ cities, curated destinations,
@@ -167,7 +196,7 @@ count only the stays inside, so a card said 0 while its page listed 13.
 | Read | DB operations | Notes |
 |---|---|---|
 | search, no dates | 2 (aggregate, card find) | edge-cached 5 min, tag `listings` |
-| search with dates | 3 (bookingnights distinct, aggregate, card find) | `no-store` as before |
+| search with dates | 5 in 3 round trips: bookingnights distinct ‖ aggregate, then imports distinct (`{propertyId, checkIn, checkOut}` index) ‖ connected calendars of the open listings, then card find | `no-store` as before; 503 `AVAILABILITY_UNVERIFIED` when an availability read fails |
 | page past the end | ≤ 2 (no card find) | |
 | `places/index`, `countstays` | 1 | edge-cached 5 min, tag `listings` |
 

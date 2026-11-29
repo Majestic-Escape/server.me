@@ -760,12 +760,13 @@ test("Hindi script, everyday words, short names: Devanagari reads as the places 
 });
 
 // ---------------------------------------------------------------------------
-test("cost: ≤ 3 ops in every mode (with dates), ≤ 2 without; the edge caches date-less searches only", async () => {
+test("cost: ≤ 5 ops in every mode (with dates), ≤ 2 without; the edge caches date-less searches only", async () => {
   const cases = [
-    [{ location: "panaji", from: "2027-06-10", to: "2027-06-11" }, 3],
-    [{ location: "vasco", from: "2027-06-10", to: "2027-06-11", guests: "20" }, 3],
-    [{ lat: "15.57", lng: "73.77", from: "2027-06-10", to: "2027-06-11" }, 3],
-    [{ location: "Ledgerville", from: "2027-06-10", to: "2027-06-11" }, 3],
+    // with dates: ledger || listings, then live imports || connected-calendar trust (checkout's rules), then cards: 3 round trips
+    [{ location: "panaji", from: "2027-06-10", to: "2027-06-11" }, 5],
+    [{ location: "vasco", from: "2027-06-10", to: "2027-06-11", guests: "20" }, 5],
+    [{ lat: "15.57", lng: "73.77", from: "2027-06-10", to: "2027-06-11" }, 5],
+    [{ location: "Ledgerville", from: "2027-06-10", to: "2027-06-11" }, 5],
     [{ location: "panaji" }, 2],
     [{ location: "vasco" }, 2],
     [{ placeId: PANAJI, limit: "1", page: "9" }, 1],

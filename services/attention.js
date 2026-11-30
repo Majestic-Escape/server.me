@@ -279,4 +279,57 @@ async function paymentRefused({ orderId, paymentId, amountPaise, code, message }
   }
 }
 
-module.exports = { flag, retryAlert, list, resolve, alertEmails, refundFailed, refundsStillOwed, paymentRefused, REASONS };
+// A guest tried to pay for a stay above Razorpay's per-payment cap: it cannot be paid
+// online, so the team gets the lead (guest contact, stay, total) to arrange it another
+// way. At most once a day per guest and listing: retries never flood the shared mail quota.
+async function overPaymentLimit({ booking, user, amountPaise, now = new Date() }) {
+  const to = alertEmails();
+  if (!to.length) {
+    console.error("[payments] CRITICAL stay above the payment limit and no OPS_ALERT_EMAIL / ADMIN_EMAIL configured", { bookingId: String(booking._id) });
+    return;
+  }
+  const since = new Date(now.getTime() - 24 * 60 * 60 * 1000);
+  if (await Booking.exists({ userId: booking.userId, propertyId: booking.propertyId, "notifications.overLimitAlertAt": { $gte: since } })) return;
+  await Booking.updateOne({ _id: booking._id }, { $set: { "notifications.overLimitAlertAt": now } });
+  const listing = await require("../models/ListingProperty").findById(booking.propertyId).select("title").lean();
+  const day = (d) => new Date(d).toISOString().slice(0, 10);
+  const nights = Math.round((new Date(booking.checkOut) - new Date(booking.checkIn)) / (24 * 60 * 60 * 1000));
+  const amount = `₹${((Number(amountPaise) || 0) / 100).toLocaleString("en-IN")}`;
+  const name = [user && user.firstName, user && user.lastName].filter(Boolean).join(" ") || "-";
+  const message =
+    `A guest tried to book a stay that costs more than Razorpay takes in one payment, so they could not pay online.\n\n` +
+    `Guest: ${name}, ${(user && user.email) || "-"}, ${(user && user.phoneNumber) || "-"}\n` +
+    `Stay: ${(listing && listing.title) || "listing"} (${booking.propertyId}), ${day(booking.checkIn)} to ${day(booking.checkOut)}, ${nights} nights, ${booking.guests || "-"} guests${booking.infants ? ` + ${booking.infants} infant(s)` : ""}\n` +
+    `Total: ${amount}\n\n` +
+    `The guest was told our team will contact them. Arrange the booking another way, or ask Razorpay to raise the per-payment limit so stays like this can be paid online. The nights were not held.`;
+  try {
+    const subject = `Action needed: booking request above the online payment limit (${amount})`;
+    await Promise.all(to.map((email) => emailer.sendHostNotification(email, "Admin", message, { subject, tag: "Action needed" })));
+  } catch (err) {
+    console.error("[payments] over-limit alert e-mail failed", err.message);
+  }
+}
+
+// Razorpay refused to create an order for any other reason (keys, account, outage): guests
+// are told to try again, but a checkout that keeps failing must never go unnoticed.
+// At most one alert an hour across all bookings, so an outage does not flood the inbox.
+async function orderFailed({ booking, amountPaise, error, now = new Date() }) {
+  const to = alertEmails();
+  if (!to.length) return;
+  const since = new Date(now.getTime() - 60 * 60 * 1000);
+  if (await Booking.exists({ "notifications.orderFailedAlertAt": { $gte: since } })) return;
+  await Booking.updateOne({ _id: booking._id }, { $set: { "notifications.orderFailedAlertAt": now } });
+  const message =
+    `A guest could not start a payment: Razorpay refused to create the order for booking ${booking._id} ` +
+    `(₹${((Number(amountPaise) || 0) / 100).toLocaleString("en-IN")}). Razorpay said: "${error}".\n\n` +
+    `The guest was asked to try again. If this keeps happening, nobody can pay: check the Razorpay dashboard ` +
+    `(account status, API keys) and the server logs ("[payments] Razorpay refused the order"). ` +
+    `This alert is sent at most once an hour.`;
+  try {
+    await Promise.all(to.map((email) => emailer.sendHostNotification(email, "Admin", message, { subject: "Action needed: a guest could not start a payment", tag: "Action needed" })));
+  } catch (err) {
+    console.error("[payments] order-failed alert e-mail failed", err.message);
+  }
+}
+
+module.exports = { flag, retryAlert, list, resolve, alertEmails, refundFailed, refundsStillOwed, paymentRefused, overPaymentLimit, orderFailed, REASONS };

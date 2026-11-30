@@ -25,6 +25,9 @@ const ACTIONS = [
   "site.hero.draft_expire",
   // website sections switches (services/siteSections.js); target: SiteSetting "site_sections", details { before, after }
   "site.sections.update",
+  // refunds owed (services/refunds.js): an admin retried one now, or recorded it as paid another way; target: Payment
+  "refund.retried",
+  "refund.settled_manually",
 ];
 // Targets that are singleton documents with a string id instead of an ObjectId.
 const KEYED_TARGETS = ["SiteSetting"];

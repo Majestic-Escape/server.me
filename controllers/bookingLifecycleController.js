@@ -8,11 +8,16 @@
 // status change is a conditional update.
 const mongoose = require("mongoose");
 const Booking = require("../models/Booking");
+const BookingNight = require("../models/BookingNight");
 const Payment = require("../models/Payment");
 const ListingProperty = require("../models/ListingProperty");
 const inventory = require("../services/inventory");
 const { quoteStay, zeroQuote } = require("../services/pricing");
-const { refundBookingPayment, PaymentError, commitmentRefusal } = require("../services/payments");
+const { PaymentError, commitmentRefusal } = require("../services/payments");
+const refunds = require("../services/refunds");
+const policy = require("../services/cancellationPolicy");
+const requestExpiry = require("../services/requestExpiry");
+const { closeBooking, publicRefund } = require("../services/bookingClosure");
 const calendarSync = require("../services/calendarSync");
 const notify = require("../services/bookingNotifications");
 const attention = require("../services/attention");
@@ -21,6 +26,7 @@ const { isObjectId, rejectInvalidId } = require("../middleware/validateObjectId"
 const { bookingForActor } = require("../utils/bookingView");
 const { bookingListingSnapshot } = require("../utils/sanitizeResponse");
 const { detectContactInParts } = require("../utils/contactModeration");
+const adminAudit = require("../services/adminAudit");
 
 // Product limits are OFF unless configured: neither the pre-S backend nor the
 // booking calendar (which only disables past and taken dates) ever limited
@@ -35,9 +41,6 @@ const ABUSE_MAX_NIGHTS = 366;
 const MAX_GUEST_ROWS = 50;
 const POPULATE = "userId hostId propertyId payment";
 const TERMINAL = ["rejected", "cancelled"];
-
-const moderateSeconds = Number(process.env.MODERATE_POLICY_DAYS) * 24 * 60 * 60;
-const flexibleSeconds = Number(process.env.FLEXIBLE_POLICY_DAYS) * 60 * 60; // (hours — unchanged)
 
 function fail(res, status, code, message, extra = {}) {
   return res.status(status).json({ success: false, code, message, statusCode: status, ...extra });
@@ -366,7 +369,11 @@ exports.markBookingAsPaid = async (req, res) => {
     if (booking.paymentStatus !== "paid") {
       return fail(res, 409, "PAYMENT_NOT_RECORDED", "Payment has not been verified for this booking");
     }
+    // a booking closed meanwhile never gets its "booked" mails (or the host's contact)
+    if (TERMINAL.includes(booking.status)) return changed(res, booking);
     const sent = await sendPaidNotifications(booking);
+    // closed between the read above and the send
+    if (sent.skipped) return changed(res, await Booking.findById(booking._id).select("status closedReason").lean());
     if (sent.error === "PAYMENT_NOT_FOUND") return fail(res, 404, "PAYMENT_NOT_FOUND", "Payment not found");
     if (sent.error) return fail(res, 502, "NOTIFY_FAILED", "Booking is paid but notifications could not be sent");
     return res.status(200).json({ success: true, data: bookingForActor(booking, actor), alreadyNotified: !!sent.alreadyNotified });
@@ -404,14 +411,26 @@ exports.confirmBooking = async (req, res) => {
     if (!booking) return;
     if (!(authz.isBookingHost(actor, booking) || authz.isAdmin(actor))) return authz.forbid(res);
     if (booking.needsAttention) return fail(res, 409, "UNDER_REVIEW", "This booking is being reviewed by the Majestic Escape team", { needsAttention: booking.needsAttention });
-    if (booking.paymentStatus !== "paid") return fail(res, 409, "PAYMENT_NOT_RECORDED", "Booking is not paid");
     if (booking.status === "confirmed") return res.status(200).json({ success: true, alreadyConfirmed: true });
+    if (TERMINAL.includes(booking.status)) return changed(res, booking);
+    if (booking.paymentStatus !== "paid") return fail(res, 409, "PAYMENT_NOT_RECORDED", "Booking is not paid");
+    const now = new Date();
+    // Past its deadline a request can no longer be accepted: it expires now
+    // (the guest is refunded) whether or not the clock got there first.
+    if (booking.requestExpiresAt && booking.requestExpiresAt <= now) {
+      const expired = await requestExpiry.expireOne(booking._id, { now });
+      // closed some other way at this very moment (the guest withdrew): say that instead
+      if (!expired.expired) return changed(res, await Booking.findById(booking._id).select("status closedReason").lean());
+      return fail(res, 409, "REQUEST_EXPIRED", "This request expired before it was accepted, so the guest gets a full refund and the dates are open again.", { status: "cancelled", closedReason: "request_expired" });
+    }
+    // Conditional on the request still being open and in time: the guest
+    // withdrawing or the request expiring at this very moment wins or loses as a whole.
     const updated = await Booking.findOneAndUpdate(
-      { _id: booking._id, status: "pending", paymentStatus: "paid" },
-      { $set: { status: "confirmed", updatedAt: new Date() } },
+      { _id: booking._id, status: "pending", paymentStatus: "paid", $or: [{ requestExpiresAt: null }, { requestExpiresAt: { $gt: now } }] },
+      { $set: { status: "confirmed", updatedAt: now } },
       { new: true },
     ).populate(POPULATE);
-    if (!updated) return fail(res, 409, "INVALID_TRANSITION", `Cannot confirm a ${booking.status} booking`);
+    if (!updated) return changed(res, await Booking.findById(booking._id).select("status closedReason").lean());
     const payment = updated.payment || (await Payment.findOne({ bookingId: updated._id, status: { $in: ["paid", "refund initiated", "refunded"] } }));
     if (!payment) return fail(res, 404, "PAYMENT_NOT_FOUND", "Payment not found");
     await notify.deliverHostConfirmed(updated, payment); // once; a failure is logged and retried by the sweep
@@ -421,57 +440,116 @@ exports.confirmBooking = async (req, res) => {
   }
 };
 
-// Shared cancellation core: authorise → (refund) → conditional status change
-// → release nights → notify. A refund failure leaves the booking untouched.
-async function cancelCore({ req, res, bookingId, allowed, nextStatus, refund, notifyFn, label, skipNotify }) {
+// The status a booking has now, for a refused change ("it changed while you looked").
+function changed(res, current) {
+  const status = current ? current.status : "unknown";
+  const reason = (current && current.closedReason) || null;
+  const why = {
+    request_withdrawn: "The guest withdrew this request.",
+    request_expired: "This request expired before it was answered.",
+    host_declined: "The host declined this request.",
+  }[reason];
+  return fail(res, 409, TERMINAL.includes(status) ? "ALREADY_CLOSED" : "BOOKING_CHANGED", why || `This booking changed just now (it is ${status}). Refresh to see where it stands.`, { status, closedReason: reason });
+}
+
+// Shared closing core: authorise, decide, then ONE conditional status change
+// (services/bookingClosure.js): the nights are released and any refund owed
+// is settled. A refund that cannot be completed right now stays owed
+// (retried, visible to the guest and the admins, ops told) instead of keeping
+// the booking open. `expectStatus` (optional): the status the caller's screen
+// showed; a click made on an out-of-date screen is refused, never applied to
+// the new state (the host accepted while the guest pressed "Withdraw").
+async function cancelCore({ req, res, bookingId, allowed, decide, notifyFn, label, skipNotify }) {
   const actor = await authz.resolveActor(req);
   const booking = await loadBooking(res, bookingId);
   if (!booking) return;
   if (!allowed(actor, booking)) return authz.forbid(res);
   if (refuseImported(res, booking)) return;
-  if (TERMINAL.includes(booking.status)) {
-    return fail(res, 409, "ALREADY_CLOSED", `Booking is already ${booking.status}`);
-  }
-  let refundResult = { refunded: false };
-  const shouldRefund = typeof refund === "function" ? refund(booking) : !!refund;
-  // The refund is driven by the captured payment row, not by the booking's
-  // paymentStatus: a booking parked in the attention queue (money captured,
-  // booking not marked paid) must still be refundable through admin cancel.
-  if (shouldRefund && (booking.paymentStatus === "paid" || booking.needsAttention)) {
-    refundResult = await refundBookingPayment({ booking, reason: label }); // throws PaymentError on gateway failure
-  }
-  const closeSet = { status: nextStatus, holdExpiresAt: null, updatedAt: new Date() };
-  if (booking.needsAttention) {
-    closeSet.needsAttention = null;
-    closeSet.attentionResolvedAt = new Date();
-    closeSet.attentionResolution = `${label} by ${actor.id}`;
-  }
-  const updated = await Booking.findOneAndUpdate(
-    { _id: booking._id, status: { $nin: TERMINAL } },
-    { $set: closeSet },
-    { new: true },
-  ).populate(POPULATE);
-  if (!updated) return fail(res, 409, "ALREADY_CLOSED", "Booking was closed by another request");
-  await inventory.releaseNights(updated._id);
-  if (!(skipNotify && skipNotify(booking))) {
+  if (TERMINAL.includes(booking.status)) return changed(res, booking);
+  const expect = req.body && req.body.expectStatus;
+  if (expect !== undefined && expect !== null && expect !== booking.status) return changed(res, booking);
+  const now = new Date();
+  // Money is driven by the captured payment, not only the booking's paymentStatus:
+  // a booking parked in the attention queue (captured, not marked paid) is refundable too.
+  // (a host block carries paymentStatus "paid" with no money behind it)
+  const paid = booking.action !== "host" && (booking.paymentStatus === "paid" || !!booking.needsAttention);
+  const decision = decide(booking, now, actor);
+  if (decision.error) return fail(res, 409, decision.error.code, decision.error.message);
+  const closed = await closeBooking({ booking, nextStatus: decision.nextStatus, closedReason: decision.closedReason, refund: decision.refund && paid, by: String(actor.id), label, now });
+  if (!closed.ok) return changed(res, await Booking.findById(booking._id).select("status closedReason").lean());
+  const updated = await Booking.findById(booking._id).populate(POPULATE);
+  let mailed = !!(skipNotify && skipNotify(booking)); // nothing to tell anyone
+  if (!mailed) {
     try {
-      await notifyFn(updated);
+      await (decision.notify || notifyFn)(updated, { refund: closed.refund, paid, unclear: closed.refundUnclear });
+      if (closed.refund) await refunds.noteTold(closed.paymentRowId, closed.refund.status);
+      mailed = true;
     } catch (err) {
+      // booking maintenance sends the undelivered ones later (bookingClosure.retryClosureMails)
       console.error(`${label}: notifications failed`, err.message);
     }
   }
+  if (mailed) await Booking.updateOne({ _id: booking._id }, { $set: { "notifications.closedAt": new Date() } }).catch(() => {});
+  const sent = !!closed.refund && ["pending", "processed"].includes(closed.refund.status);
   return res.status(200).json({
     success: true,
-    message: refundResult.refunded ? "Refund issued and booking terminated" : "Booking cancelled without refund",
-    refunded: !!refundResult.refunded,
+    message: sent
+      ? "Refund issued and booking terminated"
+      : closed.refund
+        ? "Booking cancelled; the refund is owed and being retried"
+        : closed.refundUnclear
+          ? "Booking cancelled; our team is checking the refund"
+          : "Booking cancelled without refund",
+    refunded: sent,
+    refund: publicRefund(closed.refund),
+    refundUnclear: closed.refundUnclear || undefined,
     data: bookingForActor(updated, actor),
   });
 }
 
-// PATCH /booking/host/cancel — host rejects (full refund)
+// From the check-in day (India time) a stay is under way and its host payout
+// is due: only Majestic (an admin) can cancel it then.
+function stayStarted(b, now, actor) {
+  if (authz.isAdmin(actor)) return null;
+  const day = inventory.utcDay(b.checkIn);
+  const startIST = day ? day.getTime() - 330 * 60_000 : Infinity;
+  return now.getTime() >= startIST ? { code: "STAY_STARTED", message: "This stay has started, so it can't be cancelled here. Contact Majestic support if it must be cancelled." } : null;
+}
+
+// A request: paid on a request-to-book listing (it carries an answer deadline).
+const isRequest = (b) => !!b.requestExpiresAt || !!(b.propertyId && b.propertyId.bookingType && b.propertyId.bookingType.manual);
+
+// The guest's side of a cancellation (PATCH /booking/user/terminate): a request
+// the host has not accepted is withdrawn (full refund, any policy); a stay is
+// cancelled with the refund the published policy gives, and only before its
+// check-in day (from then on only an admin can).
+function guestDecision(b, now, actor) {
+  // a host's own calendar block is opened from the calendar, never "cancelled" as a stay
+  if (b.action === "host") return { error: { code: "NOT_A_STAY", message: "This is a calendar block. Open its nights from your calendar instead." } };
+  if (b.status === "pending") {
+    if (b.paymentStatus !== "paid" && !b.needsAttention) return { nextStatus: "cancelled", closedReason: "hold_cancelled", refund: false };
+    // nothing was ever confirmed for this guest: everything goes back
+    return { nextStatus: "cancelled", closedReason: isRequest(b) ? "request_withdrawn" : "guest_cancelled", refund: true, notify: notify.notifyUserTerminated };
+  }
+  const started = stayStarted(b, now, actor);
+  if (started) return { error: started };
+  return { nextStatus: "cancelled", closedReason: "guest_cancelled", refund: policy.isRefundable(b, b.propertyId, now), notify: notify.notifyUserTerminated };
+}
+// A host who booked their own listing is that stay's guest: the guest's rules
+// apply to it on the host routes too (a full host-side refund would skip the policy).
+const ownStay = (b, actor) => !authz.isAdmin(actor) && authz.isBookingGuest(actor, b);
+
+// PATCH /booking/host/cancel — host declines a request (full refund); on a
+// stay already confirmed it is a host cancellation (same rules and mails).
 exports.cancelBooking = (req, res) =>
   cancelCore({
-    req, res, bookingId: req.body.bookingId, nextStatus: "rejected", refund: true, label: "host-reject",
+    req, res, bookingId: req.body.bookingId, label: "host-reject",
+    decide: (b, now, actor) => {
+      if (ownStay(b, actor)) return guestDecision(b, now, actor);
+      if (b.status === "pending") return { nextStatus: "rejected", closedReason: "host_declined", refund: true };
+      const started = stayStarted(b, now, actor);
+      return started ? { error: started } : { nextStatus: "cancelled", closedReason: "host_cancelled", refund: true, notify: notify.notifyHostTerminated };
+    },
     allowed: (a, b) => authz.isBookingHost(a, b) || authz.isAdmin(a),
     notifyFn: notify.notifyHostRejected,
   }).catch((err) => handleError(res, err, "cancelBooking error"));
@@ -479,65 +557,141 @@ exports.cancelBooking = (req, res) =>
 // PATCH /booking/admin/cancel — admin cancels (full refund)
 exports.cancelAdminBooking = (req, res) =>
   cancelCore({
-    req, res, bookingId: req.body.bookingId, nextStatus: "cancelled", refund: true, label: "admin-cancel",
+    req, res, bookingId: req.body.bookingId, label: "admin-cancel",
+    decide: () => ({ nextStatus: "cancelled", closedReason: "admin_cancelled", refund: true }),
     allowed: (a) => authz.isAdmin(a),
     notifyFn: notify.notifyAdminCancelled,
   }).catch((err) => handleError(res, err, "cancelAdminBooking error"));
 
-// PATCH /booking/host/terminate — host cancels a confirmed stay (full refund)
+// PATCH /booking/host/terminate — host cancels a stay (full refund)
 exports.terminateBooking = (req, res) =>
   cancelCore({
-    req, res, bookingId: req.body.bookingId, nextStatus: "cancelled", refund: true, label: "host-terminate",
+    req, res, bookingId: req.body.bookingId, label: "host-terminate",
+    decide: (b, now, actor) => {
+      if (ownStay(b, actor)) return guestDecision(b, now, actor);
+      const started = stayStarted(b, now, actor);
+      return started ? { error: started } : { nextStatus: "cancelled", closedReason: "host_cancelled", refund: true };
+    },
     allowed: (a, b) => authz.isBookingHost(a, b) || authz.isAdmin(a),
     notifyFn: notify.notifyHostTerminated,
   }).catch((err) => handleError(res, err, "terminateBooking error"));
 
-// PATCH /booking/user/terminate — guest cancels; refund only inside the
-// policy window (unchanged rule: moderate = days, flexible = hours).
+// PATCH /booking/user/terminate — the guest withdraws a request the host has
+// not accepted yet (full refund, any policy) or cancels a stay (refund per
+// the published policy, services/cancellationPolicy.js).
 exports.terminateUserBooking = (req, res) =>
   cancelCore({
-    req, res, bookingId: req.body.bookingId, nextStatus: "cancelled", label: "user-terminate",
+    req, res, bookingId: req.body.bookingId, label: "user-terminate",
     allowed: (a, b) => authz.isBookingGuest(a, b) || authz.isAdmin(a),
-    refund: (booking) => {
-      const secondsToCheckIn = (new Date(booking.checkIn) - new Date()) / 1000;
-      return (
-        (booking.cancellationPolicy === "moderate" && secondsToCheckIn >= moderateSeconds) ||
-        (booking.cancellationPolicy === "flexible" && secondsToCheckIn >= flexibleSeconds)
-      );
-    },
+    decide: guestDecision,
     notifyFn: notify.notifyUserTerminated,
     // A guest walking away from an unpaid hold: the host and ops never heard of this booking.
     skipNotify: (booking) => booking.paymentStatus === "unpaid" && !booking.needsAttention,
   }).catch((err) => handleError(res, err, "terminateUserBooking error"));
 
-// POST /booking/unblock-dates/:propertyId — host removes a calendar block.
+// "YYYY-MM-DD" (a real calendar day) as its UTC-midnight night; a UTC ("Z")
+// date-time of an older client (its 18:30Z host-calendar instants) as the UTC
+// day it falls on; anything else (another offset, garbage) is refused.
+function nightOf(value) {
+  const s = String(value || "");
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  if (m) {
+    const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+    return d.getUTCMonth() === Number(m[2]) - 1 && d.getUTCDate() === Number(m[3]) ? d : null;
+  }
+  return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d{1,3})?)?Z$/.test(s) ? inventory.utcDay(s) : null;
+}
+
+// The live host block a night belongs to: the ledger owner, or (a previous
+// tap stopped after releasing the night, possibly to a connected calendar's
+// booking that also covers it) the block whose dates still cover it.
+async function blockForNight(propertyId, day) {
+  const row = await BookingNight.findOne({ propertyId, date: day }).select("bookingId").lean();
+  if (row) {
+    const owner = await Booking.findOne({ _id: row.bookingId, status: { $nin: TERMINAL } });
+    if (owner && owner.source === "local" && owner.action === "host") return { block: owner };
+  }
+  const covering = await Booking.find({ propertyId, source: "local", action: "host", status: { $nin: TERMINAL }, checkIn: { $lt: new Date(day.getTime() + 2 * inventory.DAY_MS) }, checkOut: { $gt: new Date(day.getTime() - inventory.DAY_MS) } });
+  const block = covering.find((b) => inventory.nightsBetween(b.checkIn, b.checkOut).some((n) => n.getTime() === day.getTime()));
+  if (block) return { block };
+  return row ? { taken: true } : {};
+}
+
+// Opens one night of a block (see unblockDates). Returns null, or an error to answer.
+async function openNight(block, day) {
+  const nights = inventory.nightsBetween(block.checkIn, block.checkOut);
+  const t = day.getTime();
+  const before = nights.filter((n) => n.getTime() < t);
+  const after = nights.filter((n) => n.getTime() > t);
+  const nextDay = new Date(t + inventory.DAY_MS);
+  const now = new Date();
+  // 1. Split (atomic): the nights after become their own block; the original
+  //    keeps the nights before AND the tapped night until it is released.
+  if (after.length) {
+    const session = await mongoose.startSession();
+    try {
+      await session.withTransaction(async () => {
+        const moved = await Booking.updateOne(
+          { _id: block._id, status: block.status, checkIn: block.checkIn, checkOut: block.checkOut },
+          { $set: { checkIn: before.length ? block.checkIn : day, checkOut: nextDay, nights: before.length + 1, updatedAt: now } },
+          { session },
+        );
+        if (moved.modifiedCount !== 1) throw Object.assign(new Error("block changed"), { code: "BLOCK_CHANGED" });
+        const tail = new Booking({
+          userId: block.userId, hostId: block.hostId, propertyId: block.propertyId, source: "local", action: "host",
+          checkIn: after[0], checkOut: new Date(after[after.length - 1].getTime() + inventory.DAY_MS), nights: after.length,
+          price: 0, subTotal: 0, currency: block.currency, status: block.status, paymentStatus: block.paymentStatus,
+          guests: block.guests, adults: block.adults, children: block.children, infants: block.infants, guestData: block.guestData,
+          cancellationPolicy: block.cancellationPolicy, quote: zeroQuote(after.length), holdExpiresAt: null,
+          // its nights were exported with the original block since it was made (SyncGuard echo evidence)
+          createdAt: block.createdAt, updatedAt: now,
+        });
+        await tail.save({ session });
+        await BookingNight.updateMany({ bookingId: block._id, date: { $in: after } }, { $set: { bookingId: tail._id } }, { session });
+      });
+    } catch (err) {
+      if (err.code === "BLOCK_CHANGED") return { code: "BLOCK_CHANGED" };
+      throw err;
+    } finally {
+      await session.endSession();
+    }
+  }
+  // 2. Release the night (handed to a connected calendar's booking if one still covers it).
+  await inventory.releaseNights(block._id, { keep: before });
+  // 3. The block now ends where the opened night began (or is gone).
+  if (before.length) await Booking.updateOne({ _id: block._id, status: { $nin: TERMINAL } }, { $set: { checkOut: day, nights: before.length, updatedAt: new Date() } });
+  else await Booking.updateOne({ _id: block._id, status: { $nin: TERMINAL } }, { $set: { status: "cancelled", closedReason: "host_unblocked", closedAt: new Date(), updatedAt: new Date() } });
+  return null;
+}
+
+// POST /booking/unblock-dates/:propertyId { selectedDate: "YYYY-MM-DD" } — the
+// host opens ONE night. A block covering several nights is split around it:
+// the nights before stay in the block, the nights after become their own
+// block (one transaction), then the night is released, then the block's end
+// moves. Every intermediate state keeps the night blocked in all views, so an
+// interrupted request is finished by the next tap.
 exports.unblockDates = async (req, res) => {
   try {
     const actor = await authz.resolveActor(req);
     const { propertyId } = req.params;
-    const { selectedDate } = req.body || {};
     const listing = await ListingProperty.findById(propertyId).select("host").lean();
     if (!listing) return fail(res, 404, "LISTING_NOT_FOUND", "Listing not found");
     if (!(authz.isListingHost(actor, listing) || authz.isAdmin(actor))) return authz.forbid(res);
-    const day = inventory.utcDay(selectedDate);
+    const day = nightOf((req.body || {}).selectedDate);
     if (!day) return fail(res, 400, "INVALID_DATES", "Invalid date");
-    const to = new Date(day.getTime() + inventory.DAY_MS);
-    const block = await Booking.findOne({
-      propertyId,
-      source: "local",
-      action: "host",
-      status: { $nin: TERMINAL },
-      checkIn: { $lt: to },
-      checkOut: { $gt: day },
-    });
-    if (!block) return fail(res, 404, "NOT_FOUND", "No booking found for that date");
-    const unblock = await Booking.findOneAndUpdate(
-      { _id: block._id, status: { $nin: TERMINAL } },
-      { $set: { status: "cancelled", updatedAt: new Date() } },
-      { new: true },
-    );
-    await inventory.releaseNights(block._id);
-    return res.json({ success: true, data: unblock });
+    const found = await blockForNight(listing._id, day);
+    // (404 either way, as before: no block of yours on that night)
+    if (found.taken) return fail(res, 404, "NOT_A_BLOCK", "That night is booked, not blocked by you, so it can't be opened here.");
+    if (!found.block) return fail(res, 404, "NOT_BLOCKED", "That night isn't blocked.");
+    let block = found.block;
+    for (let round = 0; round < 3; round++) {
+      const failed = await openNight(block, day);
+      if (failed && round === 2) return fail(res, 409, "BLOCK_CHANGED", "This block changed just now. Refresh the calendar and try again.");
+      const still = await blockForNight(listing._id, day);
+      if (!still.block) return res.json({ success: true, opened: day.toISOString().slice(0, 10) });
+      block = still.block;
+    }
+    return fail(res, 409, "BLOCK_CHANGED", "This block changed just now. Refresh the calendar and try again.");
   } catch (err) {
     return handleError(res, err, "unblockDates error");
   }
@@ -589,6 +743,11 @@ exports.deleteBooking = async (req, res) => {
     if (booking.paymentStatus === "paid" && booking.action === "user") {
       return fail(res, 409, "PAID_BOOKING", "Refund/cancel the booking before deleting it");
     }
+    // money taken but not marked paid (queued for review), or a checkout still
+    // open: deleting would leave that money without a booking
+    if (await Payment.exists({ bookingId: booking._id, status: { $in: ["created", "paid", "refund initiated"] } })) {
+      return fail(res, 409, "PAYMENT_ON_BOOKING", "This booking has a payment in progress or money taken. Cancel it instead (any refund owed is then made); it can be deleted once nothing is pending.");
+    }
     await Booking.deleteOne({ _id: booking._id });
     await inventory.releaseNights(booking._id);
     return res.status(200).json({ success: true, message: "Booking deleted successfully" });
@@ -630,7 +789,9 @@ exports.getBookingById = async (req, res) => {
 // clock: sends the booking e-mails that never (fully) went out. Idempotent.
 exports.notifySweep = async (req, res) => {
   try {
-    return res.status(200).json({ success: true, summary: await notify.sweepUnsent() });
+    // also the daily backstop for booking upkeep (the 15-min calendar clock runs it too)
+    const maintenance = await require("../services/bookingMaintenance").run();
+    return res.status(200).json({ success: true, summary: await notify.sweepUnsent(), maintenance });
   } catch (err) {
     return handleError(res, err, "notifySweep error");
   }
@@ -657,8 +818,36 @@ exports.resolveAttention = async (req, res) => {
     if (!authz.isAdmin(actor)) return authz.forbid(res, "Admin access required");
     const booking = await loadBooking(res, req.body.bookingId, "propertyId");
     if (!booking) return;
+    // Refunds owed (services/refunds.js): try again now, or record that the
+    // admin settled it another way (audited; stops the retries).
+    if (["refund_retry", "refund_settled"].includes(req.body.resolution)) {
+      const owed = await Payment.find({ bookingId: booking._id, "refundDue.status": "owed" }).select("_id").lean();
+      if (!owed.length) {
+        const sent = await Payment.exists({ bookingId: booking._id, "refundDue.status": "pending" });
+        return sent
+          ? fail(res, 409, "REFUND_ALREADY_SENT", "This refund was already sent; the bank hasn't confirmed it yet. Check it in the Razorpay dashboard (nothing to retry or record here).")
+          : fail(res, 409, "NO_REFUND_OWED", "This booking has no refund owed");
+      }
+      const note = typeof req.body.note === "string" ? req.body.note.trim().slice(0, 300) : "";
+      if (req.body.resolution === "refund_settled" && !note) return fail(res, 400, "VALIDATION", "Say how the refund was settled (note)");
+      const out = [];
+      for (const p of owed) {
+        if (req.body.resolution === "refund_retry") {
+          const r = await refunds.settle(p._id);
+          await adminAudit.record(req, "refund.retried", { targetType: "Payment", targetId: p._id }, { bookingId: String(booking._id), result: r && r.status });
+          out.push(r);
+        } else {
+          const done = await refunds.dismiss(p._id, { by: actor.id, note });
+          // an attempt was running: marking it settled now could pay the guest twice
+          if (done && done.busy) return fail(res, 409, "REFUND_IN_PROGRESS", "A refund attempt is running right now. Try again in a minute.");
+          if (done && done.status === "dismissed") await adminAudit.record(req, "refund.settled_manually", { targetType: "Payment", targetId: p._id }, { bookingId: String(booking._id), note });
+          out.push(done);
+        }
+      }
+      return res.status(200).json({ success: true, refunds: out.map(publicRefund) });
+    }
     if (!["keep", "dismiss"].includes(req.body.resolution)) {
-      return fail(res, 400, "VALIDATION", 'resolution must be "keep" or "dismiss"');
+      return fail(res, 400, "VALIDATION", 'resolution must be "keep", "dismiss", "refund_retry" or "refund_settled"');
     }
     const manualListing = !!(booking.propertyId && booking.propertyId.bookingType && booking.propertyId.bookingType.manual);
     // SyncGuard: "keep" that (re-)secures nights commits a guest like a
@@ -671,7 +860,10 @@ exports.resolveAttention = async (req, res) => {
       if (!verified.ok) return fail(res, 409, verified.code, verified.code === "BEYOND_SYNC_HORIZON" ? "These dates are beyond the two years the listing's booking sites are checked for." : "The listing's connected booking sites could not be re-checked just now. Try again in a few minutes.", { channels: verified.channels });
     }
     const result = await attention.resolve({ booking, resolution: req.body.resolution, manualListing, actorId: actor.id });
-    if (!result.ok) return fail(res, result.code === "DATES_UNAVAILABLE" ? 409 : 400, result.code, result.code === "DATES_UNAVAILABLE" ? "The nights are still taken by another booking" : "Invalid resolution");
+    if (!result.ok) {
+      if (result.code === "CHANGED") return fail(res, 409, "BOOKING_CHANGED", "This booking changed meanwhile (it was closed or already resolved). Refresh to see where it stands.");
+      return fail(res, result.code === "DATES_UNAVAILABLE" ? 409 : 400, result.code, result.code === "DATES_UNAVAILABLE" ? "The nights are still taken by another booking" : "Invalid resolution");
+    }
     const fresh = await Booking.findById(booking._id).populate(POPULATE);
     if (result.resolution === "keep") {
       // The booking now stands as a normally paid one: send the post-payment

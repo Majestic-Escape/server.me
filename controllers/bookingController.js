@@ -15,6 +15,8 @@ const path = require("path");
 const mongoose = require("mongoose");
 const Agenda = require("agenda");
 const { sendEmail } = require("../utils/sendEmail");
+const { quoteStay } = require("../services/pricing");
+const notify = require("../services/bookingNotifications");
 const User = require("../models/User");
 const Razorpay = require("razorpay");
 const getUnavailableDates = require("../services/getUnavailableDates");
@@ -62,8 +64,6 @@ function isForbiddenScope(actorId, requested) {
 const TOKEN_EXPIRATION = "14d";
 const mongoConnectionString = process.env.DB_URI;
 const baseUrl = process.env.NEXTAUTH_URL;
-const moderate = process.env.MODERATE_POLICY_DAYS * 24 * 60 * 60;
-const flexible = process.env.FLEXIBLE_POLICY_DAYS * 60 * 60;
 const key = process.env.RAZORPAY_KEY_ID;
 const secret = process.env.RAZORPAY_KEY_SECRET;
 const adminEmail = process.env.ADMIN_EMAIL.split(",");
@@ -703,6 +703,9 @@ exports.modifyBooking = async (req, res) => {
     }
     if (children) {
       filter.children = Number(children);
+      if (!Number.isInteger(filter.children) || filter.children < 0) {
+        return res.status(400).json({ success: false, code: "VALIDATION", message: "children must be a whole number" });
+      }
     }
     const current = await Booking.findById(bookingId);
     if (!current) {
@@ -715,11 +718,64 @@ exports.modifyBooking = async (req, res) => {
     if (["ical", "ical_parked"].includes(current.source)) {
       return res.status(409).json({ success: false, code: "EXTERNAL_BOOKING", message: "This stay comes from a connected booking site. Change it on that site — Majestic follows automatically." });
     }
+    if (["rejected", "cancelled"].includes(current.status)) {
+      return res.status(409).json({ success: false, code: "BOOKING_CLOSED", message: "This booking is closed, so its dates can't be changed." });
+    }
+    // An unpaid checkout hold holds its nights only until it expires: moving it
+    // would leave them behind. Only a paid booking (or a host block) moves.
+    if (current.action !== "host" && current.paymentStatus !== "paid") {
+      return res.status(409).json({ success: false, code: "NOT_PAID", message: "Only paid bookings can be moved. This one is still waiting for payment." });
+    }
     // Batch S: a date/property change moves inventory. Reserve the new nights
     // first (409 if any is taken), then release the old ones — never leave a
     // window where the booking blocks nothing or two ranges at once.
     const targetProperty = filter.propertyId || current.propertyId;
     const newNights = inventory.nightsBetween(filter.checkIn, filter.checkOut);
+    const propertyChanged = String(targetProperty) !== String(current.propertyId);
+    const target = await ListingProperty.findById(targetProperty).select("title basePrice guests host status ban").lean();
+    if (!target) return res.status(404).json({ success: false, code: "LISTING_NOT_FOUND", message: "Listing not found" });
+    if (propertyChanged && (!target.host || target.status !== "active" || target.ban === true)) {
+      return res.status(409).json({ success: false, code: "LISTING_INACTIVE", message: "That listing isn't bookable right now." });
+    }
+    if (current.action !== "host") {
+      const capacity = Number(target.guests);
+      const children = filter.children ?? current.children ?? 0;
+      if (Number.isFinite(capacity) && capacity > 0 && filter.adults + children > capacity) {
+        return res.status(400).json({ success: false, code: "OVER_CAPACITY", message: `This stay allows up to ${capacity} guests` });
+      }
+      // What the guest paid must stay right: no partial charge or refund
+      // happens here (owner rule 2026-11-30), so a change that alters the
+      // total is refused with the reason. The same number of nights on the
+      // same listing keeps the booked price by definition; otherwise the new
+      // total is priced (same listing: the nightly price the guest booked at;
+      // another listing: its price) and must equal what was paid.
+      const oldNights = inventory.nightsBetween(current.checkIn, current.checkOut).length;
+      const sameTerms = !propertyChanged && newNights.length === oldNights;
+      const nightly = !propertyChanged && current.quote && Number.isFinite(current.quote.basePrice) ? current.quote.basePrice : target.basePrice;
+      let newTotalPaise = null;
+      if (!sameTerms) {
+        try {
+          newTotalPaise = quoteStay({ basePrice: nightly, nights: newNights.length }).totalPaise;
+        } catch (err) {
+          return res.status(409).json({ success: false, code: "PRICING_UNAVAILABLE", message: "This listing has no valid price, so the change can't be checked." });
+        }
+      }
+      const paidPaise = current.quote && Number.isFinite(current.quote.totalPaise) ? current.quote.totalPaise : Math.round(Number(current.price) * 100);
+      if (!sameTerms && newTotalPaise !== paidPaise) {
+        const inr = (p) => `₹${(p / 100).toLocaleString("en-IN")}`;
+        return res.status(409).json({
+          success: false,
+          code: "PRICE_WOULD_CHANGE",
+          message: `This change would change the price from ${inr(paidPaise)} to ${inr(newTotalPaise)} (${oldNights} to ${newNights.length} night${newNights.length === 1 ? "" : "s"}${propertyChanged ? ", another listing" : ""}). Price changes can't be made here: keep the same number of nights and listing price, or cancel the booking (the guest is refunded in full) and ask the guest to book again.`,
+          currentTotal: paidPaise / 100,
+          newTotal: newTotalPaise / 100,
+        });
+      }
+    }
+    // the payout follows the listing
+    if (propertyChanged) filter.hostId = target.host;
+    const before = { checkIn: current.checkIn, checkOut: current.checkOut, title: null, hostId: current.hostId, adults: current.adults, children: current.children };
+    if (propertyChanged) before.title = (await ListingProperty.findById(current.propertyId).select("title").lean())?.title || null;
     const blocksInventory = current.paymentStatus === "paid" && !["rejected", "cancelled"].includes(current.status);
     const moved = String(targetProperty) !== String(current.propertyId) || +new Date(current.checkIn) !== +filter.checkIn || +new Date(current.checkOut) !== +filter.checkOut;
     if (blocksInventory && moved && current.action !== "host") {
@@ -732,33 +788,64 @@ exports.modifyBooking = async (req, res) => {
         return res.status(409).json({ success: false, code: verified.code, message, channels: verified.channels });
       }
     }
+    // The stay's head count is its adults and children (as at booking time).
+    filter.guests = filter.adults + (filter.children ?? current.children ?? 0);
+    // 1. Take the new nights first (those it does not already hold): the old
+    //    ones are given up only once the new ones are secured, so there is no
+    //    moment in which an OTA import or another guest can take them.
+    const samePlace = String(targetProperty) === String(current.propertyId);
+    const added = [];
     if (blocksInventory && moved) {
-      const handed = await inventory.releaseNights(current._id);
-      const reserved = await inventory.reserveNights({ propertyId: targetProperty, nights: newNights, bookingId: current._id, kind: current.action === "host" ? "block" : "booking", permanent: true });
-      if (!reserved.ok) {
-        // The move did not happen: nights the release handed to an import come back first.
-        await inventory.takeBack(handed, current._id, current.action === "host" ? "block" : "booking");
-        // Put the original nights back (still ours unless another booking took them meanwhile).
-        await inventory.ensureNightsBestEffort({ propertyId: current.propertyId, nights: inventory.nightsBetween(current.checkIn, current.checkOut), bookingId: current._id, kind: current.action === "host" ? "block" : "booking" });
-        return res.status(409).json({ success: false, code: "DATES_UNAVAILABLE", message: "The new dates overlap with an existing booking" });
-      }
-      await BookingNight.updateMany({ bookingId: current._id }, { $set: { expiresAt: null } });
+      const held = new Set(samePlace ? inventory.nightsBetween(current.checkIn, current.checkOut).map((n) => n.getTime()) : []);
+      added.push(...newNights.filter((n) => !held.has(n.getTime())));
+      const reserved = await inventory.reserveNights({ propertyId: targetProperty, nights: added, bookingId: current._id, kind: current.action === "host" ? "block" : "booking", permanent: true });
+      if (!reserved.ok) return res.status(409).json({ success: false, code: "DATES_UNAVAILABLE", message: "The new dates overlap with an existing booking" });
     }
+    // 2. The booking itself, only as it was read (one cancelled or moved meanwhile is not touched).
     filter.nights = newNights.length;
     filter.updatedAt = new Date();
     if (moved) filter.datesChangedAt = filter.updatedAt;
-    const data = await Booking.findByIdAndUpdate(bookingId, filter, { new: true }).populate("userId hostId");
-    if (!data) {
-      return res
-        .status(404)
-        .json({ success: false, message: "Booking not found" });
+    let data;
+    try {
+      data = await Booking.findOneAndUpdate(
+        { _id: current._id, status: current.status, paymentStatus: current.paymentStatus, checkIn: current.checkIn, checkOut: current.checkOut, propertyId: current.propertyId },
+        filter,
+        { new: true },
+      ).populate("userId hostId propertyId payment");
+    } catch (err) {
+      data = null;
+      console.error("modifyBooking: booking update failed", String(current._id), err.message);
     }
-    // Recipients are the booking parties (were client-supplied addresses).
-    const params = { firstName: "Ad" };
-    if (data.hostId?.email) await sendEmail(data.hostId.email, 40, params);
-    if (data.userId?.email) await sendEmail(data.userId.email, 40, params);
-
-    res.status(200).json({ success: true, data: data });
+    if (!data) {
+      // the move did not happen: the nights just taken go back
+      if (added.length) await BookingNight.deleteMany({ bookingId: current._id, propertyId: targetProperty, date: { $in: added } });
+      return res.status(409).json({ success: false, code: "BOOKING_CHANGED", message: "This booking changed meanwhile (it was cancelled or moved), so nothing was changed. Refresh and try again." });
+    }
+    // 3. Give up the old nights it no longer needs (an OTA import still covering one takes it over).
+    //    Also on a change that didn't move it: re-submitting a move whose release failed cleans up.
+    //    A failed release never hides the change (it stands, and is told) — it is logged and retried once.
+    if (blocksInventory && (moved || samePlace)) {
+      const release = () => (samePlace ? inventory.releaseNights(current._id, { keep: newNights }) : inventory.releaseNights(current._id, { propertyId: current.propertyId }));
+      try {
+        await release().catch(release);
+      } catch (err) {
+        console.error("modifyBooking: old nights not released (re-submit the change to clean up)", String(current._id), err.message);
+      }
+    }
+    // Recipients are the booking parties (were client-supplied addresses);
+    // the guest and the host get the new dates, the admins template 40. A
+    // mail failure is reported, never turned into a failed change.
+    let notified = true;
+    const guestsChanged = data.adults !== before.adults || (data.children ?? 0) !== (before.children ?? 0);
+    if (moved || guestsChanged) {
+      try {
+        await notify.notifyDatesChanged(data, before);
+      } catch (err) {
+        notified = false;
+        console.error("modifyBooking: notifications failed", String(data._id), err.message);
+      }
+    }
+    res.status(200).json({ success: true, data: data, notified });
   } catch (error) {
     res.status(500).json({ success: false, error: error.message });
   }
@@ -886,10 +973,13 @@ exports.getAllUserBookings = async (req, res) => {
       action: "user",
       // refunded = a paid booking that was later cancelled / declined with
       // its money returned: it must stay in the guest's history (Cancelled /
-      // Rejected tabs). Unpaid holds are still left out.
-      paymentStatus: { $in: ["paid", "refunded"] },
+      // Rejected tabs). A payment linked to a booking that had already closed
+      // (refund owed, services/refunds.js) keeps it visible too. Unpaid holds
+      // are still left out.
+      $or: [{ paymentStatus: { $in: ["paid", "refunded"] } }, { payment: { $ne: null } }],
     })
       .populate(populateFor(actor, "guest"))
+      .populate({ path: "payment", select: "amount status paymentId refundId refundAmount refundedAt refundDue.status refundDue.amountPaise refundDue.processedAt" })
       .sort({ createdAt: -1 })
       .lean();
     if (!bookings) {
@@ -1428,7 +1518,9 @@ exports.checkDates = async (req, res) => {
     require("../services/calendarSync").nudgeProperty(propertyId, "calendar_view");
     res.json({ success: true, data: datesArray, today: todayBooking });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    // a public endpoint: the detail goes to the log, never to the caller
+    console.error("check-dates error", err.message);
+    res.status(500).json({ success: false, message: "We couldn't load this calendar. Please try again." });
   }
 };
 
@@ -1469,7 +1561,9 @@ exports.blockedDates = async (req, res) => {
       blocked: datesHostArray,
     });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    // a public endpoint: the detail goes to the log, never to the caller
+    console.error("blocked-dates error", err.message);
+    res.status(500).json({ success: false, message: "We couldn't load this calendar. Please try again." });
   }
 };
 
@@ -1834,12 +1928,4 @@ exports.blockedDates = async (req, res) => {
 // Delete a booking
 // deleteBooking: moved to controllers/bookingLifecycleController.js (Batch S)
 
-// Utility to calculate refund (add your logic here)
-const calculateRefund = (booking) => {
-  // Example logic: Partial refund based on cancellation policy
-  const now = new Date();
-  if (booking.cancellationPolicy === "strict") return 0;
-  if (booking.cancellationPolicy === "moderate") return booking.price * 0.5;
-  if (booking.cancellationPolicy === "flexible") return booking.price * 0.75;
-  return 0;
-};
+// Refund rules: services/cancellationPolicy.js (the published policy)

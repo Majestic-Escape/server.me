@@ -504,10 +504,12 @@ test("review 1: a FAILED admin move gives back the shared night its release hand
   const [imp] = await imports(x);
   assert.strictEqual(await owner(x, d + 1), String(B), "the paid stay owns d+1; the import shares it");
   await block(x, d + 5, d + 6); // the move target is taken
-  const failed = await adminMove(B, d + 5, d + 6);
+  // (moves keep the stay's two nights: a change of length would change the price and is refused)
+  const failed = await adminMove(B, d + 5, d + 7);
   assert.strictEqual(failed.status, 409, JSON.stringify(failed.body).slice(0, 200));
+  assert.strictEqual(failed.body.code, "DATES_UNAVAILABLE");
   assert.deepStrictEqual([await owner(x, d), await owner(x, d + 1)], [String(B), String(B)], "the move did not happen: the paid stay keeps both nights");
-  const ok = await adminMove(B, d + 8, d + 9);
+  const ok = await adminMove(B, d + 8, d + 10);
   assert.strictEqual(ok.status, 200, JSON.stringify(ok.body).slice(0, 200));
   assert.deepStrictEqual([await owner(x, d), await owner(x, d + 1), await owner(x, d + 8)], [null, String(imp._id), String(B)], "the move happened: d freed, d+1 handed to the import, d+8 taken");
 });

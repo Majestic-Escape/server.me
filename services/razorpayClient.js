@@ -19,7 +19,8 @@ function mockClient() {
   const fail = { ordersCreate: false, paymentsRefund: false, paymentsFetch: false, refundsFetch: false };
   const calls = { ordersCreate: 0, paymentsFetch: 0, paymentsRefund: 0, refundsFetch: 0 };
   // refundStatus: what a new refund reports ("processed" = instant, "pending" = bank still processing)
-  const mock = { orders, payments, refunds, fail, calls, refundStatus: "processed" };
+  // maxAmountPaise: Razorpay's per-payment cap (₹5,00,000 by default on an account); null = no cap
+  const mock = { orders, payments, refunds, fail, calls, refundStatus: "processed", maxAmountPaise: null };
   return {
     key_id: process.env.RAZORPAY_KEY_ID || "rzp_test_mock",
     key_secret: process.env.RAZORPAY_KEY_SECRET || "mock_secret",
@@ -29,6 +30,11 @@ function mockClient() {
         calls.ordersCreate += 1;
         if (fail.ordersCreate) throw new Error("mock: razorpay orders.create failed");
         if (!Number.isInteger(amount)) throw new Error("mock: amount must be integer paise");
+        if (mock.maxAmountPaise && amount > mock.maxAmountPaise) {
+          // the SDK's rejection, as Razorpay sends it
+          const description = "Amount exceeds maximum amount allowed.";
+          throw Object.assign(new Error(description), { statusCode: 400, error: { code: "BAD_REQUEST_ERROR", description } });
+        }
         const id = `order_mock${String(++seq).padStart(6, "0")}`;
         const order = { id, entity: "order", amount, amount_paid: 0, currency, receipt, status: "created" };
         orders.set(id, order);

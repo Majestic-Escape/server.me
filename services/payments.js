@@ -207,6 +207,23 @@ async function createOrderForBooking({ booking, user, clientAmount, clientCurren
     });
   } catch (err) {
     await Payment.deleteOne({ _id: placeholder._id });
+    const said = String((err && err.error && err.error.description) || (err && err.message) || err);
+    console.error("[payments] Razorpay refused the order", { bookingId: String(booking._id), amountPaise: quote.totalPaise, error: said });
+    if (/exceeds maximum amount/i.test(said)) {
+      // Over Razorpay's per-payment cap: this hold can never be paid, so its nights go back
+      // now (not when the hold runs out) and the guest can try fewer nights straight away;
+      // the team gets the lead to arrange it another way.
+      await require("./bookingClosure")
+        .closeBooking({ booking, nextStatus: "cancelled", closedReason: "hold_cancelled", refund: false, label: "over-payment-limit", filter: { paymentStatus: "unpaid" } })
+        .catch((e) => console.error("[payments] over-limit hold not released", String(booking._id), e.message));
+      await require("./attention")
+        .overPaymentLimit({ booking, user, amountPaise: quote.totalPaise })
+        .catch((e) => console.error("[payments] over-limit alert failed", String(booking._id), e.message));
+      throw new PaymentError(422, "AMOUNT_OVER_LIMIT", "This stay costs more than can be paid online in one payment. Our team has been told and will contact you.");
+    }
+    await require("./attention")
+      .orderFailed({ booking, amountPaise: quote.totalPaise, error: said })
+      .catch((e) => console.error("[payments] order-failed alert failed", String(booking._id), e.message));
     throw new PaymentError(502, "ORDER_FAILED", "Failed to create order");
   }
   if (order.amount !== quote.totalPaise || order.currency !== "INR") {

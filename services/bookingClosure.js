@@ -59,30 +59,51 @@ async function closeBooking({ booking, nextStatus, closedReason, refund, by = "s
     { new: true },
   );
   if (!updated) return { ok: false };
-  // the money first: once recorded, nothing can lose it
-  const money = refund ? await oweAndSettle(booking, closedReason, now) : { refund: null, paymentRowId: null };
-  await inventory.releaseNights(updated._id);
+  // The decision (refundDecision included) is recorded. The steps below finish
+  // it; one that fails is finished by reconcile() (booking maintenance), so the
+  // caller always gets the decision, never an error for a half-done close.
+  let settled = true;
+  try {
+    await inventory.releaseNights(updated._id);
+  } catch (err) {
+    settled = false;
+    console.error("[closure] nights not released yet", String(updated._id), err.message);
+  }
+  let money = { refund: null, paymentRowId: null };
+  if (refund) {
+    try {
+      money = await oweAndSettle(booking, closedReason, now);
+    } catch (err) {
+      settled = false;
+      money = { refund: null, paymentRowId: null, unclear: true };
+      console.error("[closure] refund not recorded yet", String(updated._id), err.message);
+    }
+  }
+  if (settled) await Booking.updateOne({ _id: updated._id }, { $set: { closeSettledAt: now } }).catch((err) => console.error("[closure] settled mark failed", err.message));
   return { ok: true, booking: updated, refund: money.refund, paymentRowId: money.paymentRowId, refundUnclear: !!money.unclear };
 }
 
-// Booking maintenance: closes that stopped half-way (a crash between the
-// steps above) are finished; nights still held by a closed booking are
-// released; a decided refund that was never recorded is recorded and sent.
-async function reconcile({ now = new Date(), limit = 25 } = {}) {
-  const rows = await Booking.find({ status: { $in: TERMINAL }, closedAt: { $gte: new Date(now.getTime() - 7 * 24 * 3600_000), $lte: new Date(now.getTime() - 5 * 60_000) } })
+// Booking maintenance: closes whose later steps never finished (a crash, a
+// failed write), whatever their age: the nights still held are released and
+// a decided refund that was never recorded is recorded and sent. Only closes
+// made by this code carry refundDecision; closeSettledAt marks them done.
+// A booking under review (captured, never marked paid) is refunded too: the
+// money is found from its captured payment, not from paymentStatus.
+async function reconcile({ now = new Date(), limit = 25, stopAt = Infinity } = {}) {
+  const rows = await Booking.find({ status: { $in: TERMINAL }, refundDecision: { $in: ["full", "none"] }, closeSettledAt: null, closedAt: { $lte: new Date(now.getTime() - 5 * 60_000) } })
     .sort({ closedAt: 1 })
-    .limit(200)
+    .limit(limit)
     .select("_id status paymentStatus payment price closedReason refundDecision")
     .lean();
-  const out = { released: 0, owed: 0 };
+  const out = { released: 0, owed: 0, settled: 0 };
   for (const b of rows) {
-    if (out.released + out.owed >= limit) break;
+    if (Date.now() > stopAt) break;
     try {
       if (await BookingNight.exists({ bookingId: b._id })) {
         await inventory.releaseNights(b._id);
         out.released += 1;
       }
-      if (b.refundDecision === "full" && b.paymentStatus === "paid") {
+      if (b.refundDecision === "full") {
         const payment = await capturedPayment(b);
         if (payment && !payment.refundDue) {
           await refunds.owe(payment._id, { reason: b.closedReason || "closed", now });
@@ -90,11 +111,57 @@ async function reconcile({ now = new Date(), limit = 25 } = {}) {
           out.owed += 1;
         }
       }
+      await Booking.updateOne({ _id: b._id, closeSettledAt: null }, { $set: { closeSettledAt: now } });
+      out.settled += 1;
     } catch (err) {
       console.error("[closure] reconcile failed", String(b._id), err.message);
     }
   }
   return out;
+}
+
+// Closing mails that did not all go out (the mail provider was down) are sent
+// again on later runs for 3 days. deliver() records each delivered recipient
+// per flow, so nobody is mailed twice; the guest is told the refund as it
+// stands now. notifications.closedAt marks a close whose mails all went out.
+const CLOSURE_NOTIFIER = {
+  guest_cancelled: "notifyUserTerminated",
+  request_withdrawn: "notifyUserTerminated",
+  host_declined: "notifyHostRejected",
+  host_cancelled: "notifyHostTerminated",
+  admin_cancelled: "notifyAdminCancelled",
+  request_expired: "notifyRequestExpired",
+};
+async function retryClosureMails({ now = new Date(), limit = 10, stopAt = Infinity } = {}) {
+  const notify = require("./bookingNotifications");
+  const rows = await Booking.find({
+    status: { $in: TERMINAL },
+    closedReason: { $in: Object.keys(CLOSURE_NOTIFIER) },
+    closedAt: { $gte: new Date(now.getTime() - 3 * 24 * 3600_000), $lte: new Date(now.getTime() - 10 * 60_000) },
+    "notifications.closedAt": null,
+  })
+    .sort({ closedAt: 1 })
+    .limit(limit)
+    .select("_id")
+    .lean();
+  let sent = 0;
+  for (const { _id } of rows) {
+    if (Date.now() > stopAt) break;
+    const booking = await Booking.findById(_id).populate("userId hostId propertyId payment");
+    if (!booking || !booking.userId || !booking.hostId) continue;
+    const due = await Payment.findOne({ bookingId: booking._id, "refundDue.status": { $exists: true } }).sort({ "refundDue.owedAt": -1 }).lean();
+    const refund = due ? refunds.view(due) : null;
+    const paid = !!due || ["paid", "refunded"].includes(booking.paymentStatus);
+    try {
+      await notify[CLOSURE_NOTIFIER[booking.closedReason]](booking, { refund, paid, unclear: booking.refundDecision === "full" && !due });
+      await Booking.updateOne({ _id }, { $set: { "notifications.closedAt": now } });
+      if (due) await refunds.noteTold(due._id, refund.status);
+      sent += 1;
+    } catch (err) {
+      console.error("[closure] closing mails still not delivered", String(_id), err.message);
+    }
+  }
+  return { sent };
 }
 
 // The guest-facing shape of a refund in API answers (rupees, no internals).
@@ -120,4 +187,4 @@ async function settleLateCapture({ paymentRowId, lateCapture: kind }) {
   return refund;
 }
 
-module.exports = { closeBooking, capturedPayment, publicRefund, settleLateCapture, reconcile, TERMINAL };
+module.exports = { closeBooking, capturedPayment, publicRefund, settleLateCapture, reconcile, retryClosureMails, TERMINAL };

@@ -272,13 +272,20 @@ exports.cronSweep = async (req, res) => {
     const full = req.query.mode === "full";
     const source = req.get("x-vercel-cron-schedule") ? "vercel_cron" : String(req.query.source || "external_clock").replace(/[^a-z0-9_-]/gi, "").slice(0, 30);
     if (full) await calendarSync.alertIfClockStale().catch((err) => console.error("[syncguard] clock alert failed", err.message));
-    const summary = await calendarSync.runDue({ budgetMs: full ? 240_000 : 50_000, full, reason: full ? "daily_full" : "clock", source });
+    // A calendar failure must not stop the booking upkeep below; it still fails the answer.
+    let summary;
+    try {
+      summary = await calendarSync.runDue({ budgetMs: full ? 240_000 : 50_000, full, reason: full ? "daily_full" : "clock", source });
+    } catch (err) {
+      console.error("[syncguard] sweep failed", err.message);
+      summary = { error: "calendar sync failed" };
+    }
     // The same clock drives booking upkeep (request deadlines, refunds owed):
     // after the calendar work, bounded, and never able to fail the sweep.
     const bookings = await require("../services/bookingMaintenance")
       .run({ budgetMs: 10_000 })
       .catch((err) => ({ error: err.message }));
-    return res.json({ success: true, summary, bookings });
+    return res.status(summary.error ? 500 : 200).json({ success: !summary.error, summary, bookings });
   } catch (err) {
     return handle(res, err, "sweep");
   }

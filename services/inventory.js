@@ -196,7 +196,9 @@ async function extendHold({ bookingId, nights, now = new Date() }) {
     { bookingId, expiresAt: { $ne: null } },
     { $set: { expiresAt: holdExpiry(now) } },
   );
-  return true;
+  // a lapsed night another checkout reclaimed between the count and the
+  // extension is gone: count again now that what is left can't be reclaimed
+  return (await BookingNight.countDocuments({ bookingId, date: { $in: nights } })) === nights.length;
 }
 
 // Makes the nights permanent after payment. Returns the number of nights

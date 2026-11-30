@@ -144,15 +144,18 @@ async function resolve({ booking, resolution, manualListing, actorId }) {
     const listingId = booking.propertyId && booking.propertyId._id ? booking.propertyId._id : booking.propertyId; // may be populated
     const imported = await inventory.importedOverlap(listingId, nights, booking._id);
     if (imported) return { ok: false, code: "DATES_UNAVAILABLE", conflicts: [{ bookingId: imported._id, kind: "ical" }] };
-    const owned = await inventory.finalizeNights({ bookingId: booking._id, nights });
-    if (owned < nights.length) {
-      // take only the nights it no longer holds (the ones it holds stay put)
-      const mine = new Set((await BookingNight.find({ bookingId: booking._id, date: { $in: nights } }).select("date").lean()).map((r) => r.date.getTime()));
-      const missing = nights.filter((n) => !mine.has(n.getTime()));
-      const reserved = await inventory.reserveNights({ propertyId: listingId, nights: missing, bookingId: booking._id, permanent: true });
+    // Nothing becomes permanent until every night is ours: its lapsed holds are
+    // renewed (so no other checkout reclaims them meanwhile), the nights it lost
+    // are taken back, and only then are all of them made permanent. A failed
+    // keep leaves only holds behind, which lapse on their own.
+    await BookingNight.updateMany({ bookingId: booking._id, expiresAt: { $ne: null } }, { $set: { expiresAt: inventory.holdExpiry() } });
+    const mine = new Set((await BookingNight.find({ bookingId: booking._id, date: { $in: nights } }).select("date").lean()).map((r) => r.date.getTime()));
+    const missing = nights.filter((n) => !mine.has(n.getTime()));
+    if (missing.length) {
+      const reserved = await inventory.reserveNights({ propertyId: listingId, nights: missing, bookingId: booking._id });
       if (!reserved.ok) return { ok: false, code: "DATES_UNAVAILABLE", conflicts: reserved.conflicts };
-      await inventory.finalizeNights({ bookingId: booking._id, nights });
     }
+    if ((await inventory.finalizeNights({ bookingId: booking._id, nights })) < nights.length) return { ok: false, code: "DATES_UNAVAILABLE" };
     // a request kept for the host gets a fresh answer deadline (services/requestExpiry.js)
     const now = new Date();
     const deadline = manualListing ? cancellationPolicy.requestDeadline(booking, booking.propertyId, now) : null;

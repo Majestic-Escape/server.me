@@ -421,7 +421,7 @@ exports.confirmBooking = async (req, res) => {
       const expired = await requestExpiry.expireOne(booking._id, { now });
       // closed some other way at this very moment (the guest withdrew): say that instead
       if (!expired.expired) return changed(res, await Booking.findById(booking._id).select("status closedReason").lean());
-      return fail(res, 409, "REQUEST_EXPIRED", "This request expired before it was accepted, so the guest has been refunded in full and the dates are open again.", { status: "cancelled", closedReason: "request_expired" });
+      return fail(res, 409, "REQUEST_EXPIRED", "This request expired before it was accepted, so the guest gets a full refund and the dates are open again.", { status: "cancelled", closedReason: "request_expired" });
     }
     // Conditional on the request still being open and in time: the guest
     // withdrawing or the request expiring at this very moment wins or loses as a whole.
@@ -471,20 +471,25 @@ async function cancelCore({ req, res, bookingId, allowed, decide, notifyFn, labe
   const now = new Date();
   // Money is driven by the captured payment, not only the booking's paymentStatus:
   // a booking parked in the attention queue (captured, not marked paid) is refundable too.
-  const paid = booking.paymentStatus === "paid" || !!booking.needsAttention;
+  // (a host block carries paymentStatus "paid" with no money behind it)
+  const paid = booking.action !== "host" && (booking.paymentStatus === "paid" || !!booking.needsAttention);
   const decision = decide(booking, now, actor);
   if (decision.error) return fail(res, 409, decision.error.code, decision.error.message);
   const closed = await closeBooking({ booking, nextStatus: decision.nextStatus, closedReason: decision.closedReason, refund: decision.refund && paid, by: String(actor.id), label, now });
   if (!closed.ok) return changed(res, await Booking.findById(booking._id).select("status closedReason").lean());
   const updated = await Booking.findById(booking._id).populate(POPULATE);
-  if (!(skipNotify && skipNotify(booking))) {
+  let mailed = !!(skipNotify && skipNotify(booking)); // nothing to tell anyone
+  if (!mailed) {
     try {
       await (decision.notify || notifyFn)(updated, { refund: closed.refund, paid, unclear: closed.refundUnclear });
       if (closed.refund) await refunds.noteTold(closed.paymentRowId, closed.refund.status);
+      mailed = true;
     } catch (err) {
+      // booking maintenance sends the undelivered ones later (bookingClosure.retryClosureMails)
       console.error(`${label}: notifications failed`, err.message);
     }
   }
+  if (mailed) await Booking.updateOne({ _id: booking._id }, { $set: { "notifications.closedAt": new Date() } }).catch(() => {});
   const sent = !!closed.refund && ["pending", "processed"].includes(closed.refund.status);
   return res.status(200).json({
     success: true,
@@ -514,12 +519,33 @@ function stayStarted(b, now, actor) {
 // A request: paid on a request-to-book listing (it carries an answer deadline).
 const isRequest = (b) => !!b.requestExpiresAt || !!(b.propertyId && b.propertyId.bookingType && b.propertyId.bookingType.manual);
 
+// The guest's side of a cancellation (PATCH /booking/user/terminate): a request
+// the host has not accepted is withdrawn (full refund, any policy); a stay is
+// cancelled with the refund the published policy gives, and only before its
+// check-in day (from then on only an admin can).
+function guestDecision(b, now, actor) {
+  // a host's own calendar block is opened from the calendar, never "cancelled" as a stay
+  if (b.action === "host") return { error: { code: "NOT_A_STAY", message: "This is a calendar block. Open its nights from your calendar instead." } };
+  if (b.status === "pending") {
+    if (b.paymentStatus !== "paid" && !b.needsAttention) return { nextStatus: "cancelled", closedReason: "hold_cancelled", refund: false };
+    // nothing was ever confirmed for this guest: everything goes back
+    return { nextStatus: "cancelled", closedReason: isRequest(b) ? "request_withdrawn" : "guest_cancelled", refund: true, notify: notify.notifyUserTerminated };
+  }
+  const started = stayStarted(b, now, actor);
+  if (started) return { error: started };
+  return { nextStatus: "cancelled", closedReason: "guest_cancelled", refund: policy.isRefundable(b, b.propertyId, now), notify: notify.notifyUserTerminated };
+}
+// A host who booked their own listing is that stay's guest: the guest's rules
+// apply to it on the host routes too (a full host-side refund would skip the policy).
+const ownStay = (b, actor) => !authz.isAdmin(actor) && authz.isBookingGuest(actor, b);
+
 // PATCH /booking/host/cancel — host declines a request (full refund); on a
 // stay already confirmed it is a host cancellation (same rules and mails).
 exports.cancelBooking = (req, res) =>
   cancelCore({
     req, res, bookingId: req.body.bookingId, label: "host-reject",
     decide: (b, now, actor) => {
+      if (ownStay(b, actor)) return guestDecision(b, now, actor);
       if (b.status === "pending") return { nextStatus: "rejected", closedReason: "host_declined", refund: true };
       const started = stayStarted(b, now, actor);
       return started ? { error: started } : { nextStatus: "cancelled", closedReason: "host_cancelled", refund: true, notify: notify.notifyHostTerminated };
@@ -542,6 +568,7 @@ exports.terminateBooking = (req, res) =>
   cancelCore({
     req, res, bookingId: req.body.bookingId, label: "host-terminate",
     decide: (b, now, actor) => {
+      if (ownStay(b, actor)) return guestDecision(b, now, actor);
       const started = stayStarted(b, now, actor);
       return started ? { error: started } : { nextStatus: "cancelled", closedReason: "host_cancelled", refund: true };
     },
@@ -556,16 +583,7 @@ exports.terminateUserBooking = (req, res) =>
   cancelCore({
     req, res, bookingId: req.body.bookingId, label: "user-terminate",
     allowed: (a, b) => authz.isBookingGuest(a, b) || authz.isAdmin(a),
-    decide: (b, now) => {
-      // a host's own calendar block is opened from the calendar, never "cancelled" as a stay
-      if (b.action === "host") return { error: { code: "NOT_A_STAY", message: "This is a calendar block. Open its nights from your calendar instead." } };
-      if (b.status === "pending") {
-        if (b.paymentStatus !== "paid" && !b.needsAttention) return { nextStatus: "cancelled", closedReason: "hold_cancelled", refund: false };
-        // nothing was ever confirmed for this guest: everything goes back
-        return { nextStatus: "cancelled", closedReason: isRequest(b) ? "request_withdrawn" : "guest_cancelled", refund: true };
-      }
-      return { nextStatus: "cancelled", closedReason: "guest_cancelled", refund: policy.isRefundable(b, b.propertyId, now) };
-    },
+    decide: guestDecision,
     notifyFn: notify.notifyUserTerminated,
     // A guest walking away from an unpaid hold: the host and ops never heard of this booking.
     skipNotify: (booking) => booking.paymentStatus === "unpaid" && !booking.needsAttention,
@@ -804,17 +822,25 @@ exports.resolveAttention = async (req, res) => {
     // admin settled it another way (audited; stops the retries).
     if (["refund_retry", "refund_settled"].includes(req.body.resolution)) {
       const owed = await Payment.find({ bookingId: booking._id, "refundDue.status": "owed" }).select("_id").lean();
-      if (!owed.length) return fail(res, 409, "NO_REFUND_OWED", "This booking has no refund owed");
+      if (!owed.length) {
+        const sent = await Payment.exists({ bookingId: booking._id, "refundDue.status": "pending" });
+        return sent
+          ? fail(res, 409, "REFUND_ALREADY_SENT", "This refund was already sent; the bank hasn't confirmed it yet. Check it in the Razorpay dashboard (nothing to retry or record here).")
+          : fail(res, 409, "NO_REFUND_OWED", "This booking has no refund owed");
+      }
       const note = typeof req.body.note === "string" ? req.body.note.trim().slice(0, 300) : "";
       if (req.body.resolution === "refund_settled" && !note) return fail(res, 400, "VALIDATION", "Say how the refund was settled (note)");
       const out = [];
       for (const p of owed) {
-        if (req.body.resolution === "refund_retry") out.push(await refunds.settle(p._id));
-        else {
+        if (req.body.resolution === "refund_retry") {
+          const r = await refunds.settle(p._id);
+          await adminAudit.record(req, "refund.retried", { targetType: "Payment", targetId: p._id }, { bookingId: String(booking._id), result: r && r.status });
+          out.push(r);
+        } else {
           const done = await refunds.dismiss(p._id, { by: actor.id, note });
           // an attempt was running: marking it settled now could pay the guest twice
           if (done && done.busy) return fail(res, 409, "REFUND_IN_PROGRESS", "A refund attempt is running right now. Try again in a minute.");
-          await adminAudit.record(req, "refund.settled_manually", { targetType: "Payment", targetId: p._id }, { bookingId: String(booking._id), note });
+          if (done && done.status === "dismissed") await adminAudit.record(req, "refund.settled_manually", { targetType: "Payment", targetId: p._id }, { bookingId: String(booking._id), note });
           out.push(done);
         }
       }

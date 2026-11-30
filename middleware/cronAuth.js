@@ -24,7 +24,11 @@ module.exports = function cronAuth(req, res, next) {
 
 // Accepts any of the named secrets (each checked in constant time). Used by
 // the calendar sweep: Vercel cron sends CRON_SECRET, an external clock gets
-// a *scoped* CALENDAR_SYNC_CRON_SECRET that cannot trigger payouts.
+// a *scoped* CALENDAR_SYNC_CRON_SECRET that cannot trigger payouts. That sweep
+// also runs booking maintenance (services/bookingMaintenance.js: request
+// expiry, owed-refund retries, closing-mail retries), all idempotent and
+// re-checked against Razorpay before any refund, so the scoped secret can
+// only make those happen sooner, never twice.
 module.exports.anyOf = (...envNames) =>
   function cronAuthAnyOf(req, res, next) {
     const presented = presentedSecret(req);

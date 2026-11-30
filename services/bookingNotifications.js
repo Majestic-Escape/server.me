@@ -65,14 +65,18 @@ function paramsFor(booking, recipient, reveal = REVEAL_NONE) {
   }
   return paramsToObject(userName, hostName, booking, recipient === "admin" ? REVEAL_VOUCHER : reveal);
 }
-function names(booking, reveal = REVEAL_NONE) {
-  return {
+function names(booking, reveal = REVEAL_NONE, payment = null) {
+  const out = {
     userName: changeToUpperCase(fullName(booking.userId)),
     hostName: changeToUpperCase(fullName(booking.hostId)),
     guest: paramsFor(booking, "guest", reveal),
     host: paramsFor(booking, "host", reveal),
     admin: paramsFor(booking, "admin"),
   };
+  // a booking not linked to its payment row yet: the id comes from the payment found for it
+  const pid = payment && payment.paymentId;
+  if (pid) for (const k of ["guest", "host", "admin"]) if (!out[k].paymentId) out[k].paymentId = pid;
+  return out;
 }
 
 // One notification step = several independent mails (guest, host, each
@@ -150,7 +154,7 @@ async function buildAttachments(booking, payment) {
 async function notifyPaid(booking, payment, { manual }) {
   if (manual) {
     // pending host approval: no contact details, no street
-    const p = names(booking);
+    const p = names(booking, REVEAL_NONE, payment);
     await deliver(booking, "paid", [
       { key: "host", to: booking.hostId.email, templateId: tpl(8), params: p.host },
       ...adminItems(9, p.admin),
@@ -159,7 +163,7 @@ async function notifyPaid(booking, payment, { manual }) {
     return;
   }
   // instant booking confirmed by the payment: the voucher emails
-  const p = names(booking, REVEAL_VOUCHER);
+  const p = names(booking, REVEAL_VOUCHER, payment);
   if (!anyPending(booking, "paid", ["host", "guest", ...adminKeys()])) return; // nothing left to send: no PDFs either
   const { invoiceAttachment, guestListOnlyAttachment, cleanup } = await buildAttachments(booking, payment);
   try {
@@ -203,7 +207,7 @@ async function scheduleReviewEmails(booking) {
 // (+guest list), admins 18, then the post-checkout review reminder.
 async function notifyHostConfirmed(booking, payment) {
   // host approved a paid booking: the voucher emails
-  const p = names(booking, REVEAL_VOUCHER);
+  const p = names(booking, REVEAL_VOUCHER, payment);
   if (anyPending(booking, "confirmed", ["guest", "host", ...adminKeys()])) {
     const { invoiceAttachment, guestListOnlyAttachment, cleanup } = await buildAttachments(booking, payment);
     try {
@@ -336,25 +340,40 @@ async function notifyDatesChanged(booking, before) {
   const sameTitle = !before.title || before.title === f.title;
   const was = `${stayDate(before.checkIn)} to ${stayDate(before.checkOut)}${sameTitle ? "" : ` at ${before.title}`}`;
   const people = `${booking.adults || 0} adult${booking.adults === 1 ? "" : "s"}${booking.children ? ` and ${booking.children} child${booking.children === 1 ? "" : "ren"}` : ""}`;
+  // only the head count changed: say that, not "new dates"
+  const moved = !sameTitle || new Date(before.checkIn).getTime() !== new Date(booking.checkIn).getTime() || new Date(before.checkOut).getTime() !== new Date(booking.checkOut).getTime();
   const items = [
     {
       key: "guest",
       to: booking.userId.email,
-      notification: {
-        firstName: firstName(booking.userId, "there"),
-        subject: `New dates for your stay at ${f.title}`,
-        message: `Our team has changed your booking. Your new dates are ${f.from} to ${f.to} at ${f.title} (before: ${was}), for ${people}. What you paid stays the same.\n\nIf these dates don't work for you, write to info@majesticescape.in. Booking ID ${f.id}.`,
-      },
+      notification: moved
+        ? {
+            firstName: firstName(booking.userId, "there"),
+            subject: `New dates for your stay at ${f.title}`,
+            message: `Our team has changed your booking. Your new dates are ${f.from} to ${f.to} at ${f.title} (before: ${was}), for ${people}. What you paid stays the same.\n\nIf these dates don't work for you, write to info@majesticescape.in. Booking ID ${f.id}.`,
+          }
+        : {
+            firstName: firstName(booking.userId, "there"),
+            subject: `Your booking at ${f.title} was updated`,
+            message: `Our team has updated your booking at ${f.title} from ${f.from} to ${f.to}: it is now for ${people}. Your dates and what you paid stay the same.\n\nIf this isn't right, write to info@majesticescape.in. Booking ID ${f.id}.`,
+          },
     },
     {
       key: "host",
       to: booking.hostId.email,
-      notification: {
-        firstName: firstName(booking.hostId, "there"),
-        subject: `New dates for a booking at ${f.title}`,
-        message: `Our team has changed a booking at ${f.title}. The new dates are ${f.from} to ${f.to} (before: ${was}), for ${f.guestFirst}, ${people}. Your calendar already shows the new dates. Booking ID ${f.id}.`,
-        ...hostLink(),
-      },
+      notification: moved
+        ? {
+            firstName: firstName(booking.hostId, "there"),
+            subject: `New dates for a booking at ${f.title}`,
+            message: `Our team has changed a booking at ${f.title}. The new dates are ${f.from} to ${f.to} (before: ${was}), for ${f.guestFirst}, ${people}. Your calendar already shows the new dates. Booking ID ${f.id}.`,
+            ...hostLink(),
+          }
+        : {
+            firstName: firstName(booking.hostId, "there"),
+            subject: `A booking at ${f.title} was updated`,
+            message: `Our team has updated ${f.guestFirst}'s booking at ${f.title} from ${f.from} to ${f.to}: it is now for ${people}. The dates stay the same. Booking ID ${f.id}.`,
+            ...hostLink(),
+          },
     },
     ...adminItems(40, names(booking).admin),
   ];
@@ -364,8 +383,9 @@ async function notifyDatesChanged(booking, before) {
       items.push({ key: "previous-host", to: previous.email, notification: { firstName: firstName(previous, "there"), subject: `A booking moved to another stay`, message: `Our team moved booking ${f.id} (${was}) to another stay. Those dates are open on your calendar again.` } });
     }
   }
-  // one flow per change (its time), so a retry of the same change never mails twice
-  await deliver(booking, `dates-changed-${new Date(booking.datesChangedAt || booking.updatedAt || Date.now()).getTime()}`, items);
+  // one flow per change (the change's own time: every admin change sets updatedAt), so a retry of
+  // the same change never mails twice and a later change (dates or only guests) is always told
+  await deliver(booking, `dates-changed-${new Date(booking.updatedAt || Date.now()).getTime()}`, items);
 }
 
 const CLOSED_PHRASE = { hold_expired: "expired (the time to complete payment had run out)", rejected: "been declined" };
@@ -420,9 +440,16 @@ async function deliverPaid(booking) {
   return { sent: true };
 }
 
+// The claim also needs the booking still open: `booking` may have been read before a cancel landed.
+async function claimConfirmed(booking) {
+  const claimed = await Booking.findOneAndUpdate({ _id: booking._id, "notifications.confirmedAt": null, status: { $nin: TERMINAL_STATUSES } }, { $set: { "notifications.confirmedAt": new Date() } });
+  if (claimed) return null;
+  return (await Booking.exists({ _id: booking._id, status: { $in: TERMINAL_STATUSES } })) ? { skipped: true } : { alreadyNotified: true };
+}
+
 async function deliverInstantConfirmed(booking) {
-  const claimed = await Booking.findOneAndUpdate({ _id: booking._id, "notifications.confirmedAt": null }, { $set: { "notifications.confirmedAt": new Date() } });
-  if (!claimed) return { alreadyNotified: true };
+  const refused = await claimConfirmed(booking);
+  if (refused) return refused;
   try {
     await notifyInstantConfirmed(booking);
   } catch (err) {
@@ -434,8 +461,8 @@ async function deliverInstantConfirmed(booking) {
 }
 
 async function deliverHostConfirmed(booking, payment) {
-  const claimed = await Booking.findOneAndUpdate({ _id: booking._id, "notifications.confirmedAt": null }, { $set: { "notifications.confirmedAt": new Date() } });
-  if (!claimed) return { alreadyNotified: true };
+  const refused = await claimConfirmed(booking);
+  if (refused) return refused;
   try {
     await notifyHostConfirmed(booking, payment);
   } catch (err) {

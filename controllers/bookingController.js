@@ -822,9 +822,15 @@ exports.modifyBooking = async (req, res) => {
       return res.status(409).json({ success: false, code: "BOOKING_CHANGED", message: "This booking changed meanwhile (it was cancelled or moved), so nothing was changed. Refresh and try again." });
     }
     // 3. Give up the old nights it no longer needs (an OTA import still covering one takes it over).
-    if (blocksInventory && moved) {
-      if (samePlace) await inventory.releaseNights(current._id, { keep: newNights });
-      else await inventory.releaseNights(current._id, { propertyId: current.propertyId });
+    //    Also on a change that didn't move it: re-submitting a move whose release failed cleans up.
+    //    A failed release never hides the change (it stands, and is told) — it is logged and retried once.
+    if (blocksInventory && (moved || samePlace)) {
+      const release = () => (samePlace ? inventory.releaseNights(current._id, { keep: newNights }) : inventory.releaseNights(current._id, { propertyId: current.propertyId }));
+      try {
+        await release().catch(release);
+      } catch (err) {
+        console.error("modifyBooking: old nights not released (re-submit the change to clean up)", String(current._id), err.message);
+      }
     }
     // Recipients are the booking parties (were client-supplied addresses);
     // the guest and the host get the new dates, the admins template 40. A
@@ -1512,7 +1518,9 @@ exports.checkDates = async (req, res) => {
     require("../services/calendarSync").nudgeProperty(propertyId, "calendar_view");
     res.json({ success: true, data: datesArray, today: todayBooking });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    // a public endpoint: the detail goes to the log, never to the caller
+    console.error("check-dates error", err.message);
+    res.status(500).json({ success: false, message: "We couldn't load this calendar. Please try again." });
   }
 };
 
@@ -1553,7 +1561,9 @@ exports.blockedDates = async (req, res) => {
       blocked: datesHostArray,
     });
   } catch (err) {
-    res.status(500).json({ success: false, message: err.message });
+    // a public endpoint: the detail goes to the log, never to the caller
+    console.error("blocked-dates error", err.message);
+    res.status(500).json({ success: false, message: "We couldn't load this calendar. Please try again." });
   }
 };
 

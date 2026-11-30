@@ -26,7 +26,7 @@ const { stayDate } = require("../utils/paramsObject");
 
 const MIN = 60_000;
 const LEASE_MS = 5 * MIN;
-const GATEWAY_TIMEOUT_MS = 60_000; // well inside the lease: a hung call never outlives its claim
+const GATEWAY_TIMEOUT_MS = 20_000; // well inside the lease (and the cron run): a hung call never outlives its claim
 const BACKOFF_MS = [15 * MIN, 60 * MIN, 4 * 60 * MIN, 12 * 60 * MIN];
 const PENDING_CHECK_MS = 30 * MIN;
 const DAY_MS = 24 * 60 * MIN;
@@ -283,13 +283,14 @@ async function mailGuest(payment, subject, text) {
   return true;
 }
 
-// A guest told "owed" (or never told: their mail failed) hears once that the money went out.
+// A guest told "owed" (or never told: their mail failed) hears once that the money went out;
+// one told "on its way" (pending) hears once more when the bank completes it.
 async function tellGuest(payment, now) {
   const claimed = await Payment.findOneAndUpdate(
     {
       _id: payment._id,
       "refundDue.status": { $in: ["pending", "processed"] },
-      $or: [{ "refundDue.guestToldStatus": "owed" }, { "refundDue.guestToldStatus": null, "refundDue.owedAt": { $lte: new Date(now.getTime() - TELL_GRACE_MS) } }],
+      $or: [{ "refundDue.guestToldStatus": "owed" }, { "refundDue.guestToldStatus": null, "refundDue.owedAt": { $lte: new Date(now.getTime() - TELL_GRACE_MS) } }, { "refundDue.status": "processed", "refundDue.guestToldStatus": "pending" }],
     },
     { $set: { "refundDue.guestToldStatus": payment.refundDue.status } },
     { new: true },
@@ -311,13 +312,16 @@ async function tellGuest(payment, now) {
 async function dismiss(paymentRowId, { by, note, now = new Date() } = {}) {
   const done = await Payment.findOneAndUpdate(
     { _id: paymentRowId, "refundDue.status": "owed", ...unleased(now) },
-    { $set: { "refundDue.status": "dismissed", "refundDue.dismissedBy": String(by || ""), "refundDue.note": String(note || "").slice(0, 300), "refundDue.processedAt": now, ...RELEASE } },
+    // the money left us another way: the payment and its booking read "refunded" like any other refund
+    { $set: { status: "refunded", "refundDue.status": "dismissed", "refundDue.dismissedBy": String(by || ""), "refundDue.note": String(note || "").slice(0, 300), "refundDue.processedAt": now, ...RELEASE } },
     { new: true },
   ).lean();
   if (!done) {
     const current = await Payment.findById(paymentRowId).lean();
     return current && current.refundDue && current.refundDue.status === "owed" ? { ...view(current), busy: true } : view(current);
   }
+  await Payment.updateOne({ _id: done._id }, { $set: { refundAmount: done.refundDue.amountPaise } });
+  await markBookingRefunded(done, done.refundDue.amountPaise, now);
   if (done.refundDue.guestToldStatus) {
     try {
       await mailGuest(done, `About your refund of ${rupees(done.refundDue.amountPaise)}`, refundText(view(done), "guest"));
@@ -357,7 +361,7 @@ async function sweep({ now = new Date(), budgetMs = 20_000, limit = 25 } = {}) {
   });
   const toTell = await Payment.find({
     "refundDue.status": { $in: ["pending", "processed"] },
-    $or: [{ "refundDue.guestToldStatus": "owed" }, { "refundDue.guestToldStatus": null, "refundDue.owedAt": { $lte: new Date(now.getTime() - TELL_GRACE_MS) } }],
+    $or: [{ "refundDue.guestToldStatus": "owed" }, { "refundDue.guestToldStatus": null, "refundDue.owedAt": { $lte: new Date(now.getTime() - TELL_GRACE_MS) } }, { "refundDue.status": "processed", "refundDue.guestToldStatus": "pending" }],
   })
     .limit(limit)
     .lean();

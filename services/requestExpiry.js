@@ -23,7 +23,9 @@ async function expireOne(bookingId, { now = new Date() } = {}) {
   try {
     await notify.notifyRequestExpired(fresh, { refund: closed.refund, paid: true, unclear: closed.refundUnclear });
     if (closed.refund) await refunds.noteTold(closed.paymentRowId, closed.refund.status);
+    await Booking.updateOne({ _id: fresh._id }, { $set: { "notifications.closedAt": new Date() } });
   } catch (err) {
+    // booking maintenance sends the undelivered ones later (bookingClosure.retryClosureMails)
     console.error("[request-expiry] notifications failed", String(bookingId), err.message);
   }
   return { expired: true, refund: closed.refund };
@@ -40,7 +42,7 @@ async function expireDue({ now = new Date(), budgetMs = 15_000, limit = 25 } = {
   return out;
 }
 
-async function remindDue({ now = new Date(), limit = 25 } = {}) {
+async function remindDue({ now = new Date(), limit = 25, stopAt = Infinity } = {}) {
   const due = await Booking.find({
     status: "pending",
     paymentStatus: "paid",
@@ -54,6 +56,7 @@ async function remindDue({ now = new Date(), limit = 25 } = {}) {
     .lean();
   let reminded = 0;
   for (const { _id } of due) {
+    if (Date.now() > stopAt) break;
     // claim first: one reminder whatever the clocks do
     const claimed = await Booking.findOneAndUpdate({ _id, status: "pending", "notifications.requestReminderAt": null }, { $set: { "notifications.requestReminderAt": now } }, { new: true }).populate(POPULATE);
     if (!claimed) continue;

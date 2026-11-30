@@ -87,6 +87,8 @@ const bookingSchema = new mongoose.Schema({
   // lapsed). The money side lives on the payment (Payment.refundDue).
   closedReason: { type: String, default: undefined },
   closedAt: { type: Date, default: undefined },
+  // every step after the closing write (refund recorded, nights released) is done (services/bookingClosure.js reconcile)
+  closeSettledAt: { type: Date, default: undefined },
   // Decided in the same write as the close: "full" refund due, or "none".
   // Lets booking maintenance finish a close that stopped half-way.
   refundDecision: { type: String, default: undefined },
@@ -129,6 +131,8 @@ const bookingSchema = new mongoose.Schema({
     attentionAt: { type: Date, default: null },
     // a request's "please answer" reminder to the host went out
     requestReminderAt: { type: Date, default: null },
+    // the closing mails (cancelled, declined, expired...) all went out, or none were due
+    closedAt: { type: Date, default: null },
     // "<flow>:<recipient>" of every e-mail already delivered, so a retried
     // step never mails the same person twice (services/bookingNotifications.js).
     sent: { type: [String], default: [] },

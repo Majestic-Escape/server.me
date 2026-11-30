@@ -14,10 +14,13 @@ async function run({ now = new Date(), budgetMs = 15_000 } = {}) {
   const stopAt = Date.now() + budgetMs;
   const left = () => Math.max(1_000, stopAt - Date.now());
   const out = {};
+  const closure = require("./bookingClosure");
   for (const [name, step] of [
     ["expired", () => requestExpiry.expireDue({ now, budgetMs: left() })],
-    ["reminded", () => requestExpiry.remindDue({ now })],
-    ["reconciled", () => require("./bookingClosure").reconcile({ now })],
+    ["reminded", () => requestExpiry.remindDue({ now, stopAt })],
+    ["reconciled", () => closure.reconcile({ now, stopAt })],
+    // before the refunds sweep: a resent closing mail already tells the refund
+    ["closureMails", () => closure.retryClosureMails({ now, stopAt })],
     ["refunds", () => refunds.sweep({ now, budgetMs: left() })],
   ]) {
     try {

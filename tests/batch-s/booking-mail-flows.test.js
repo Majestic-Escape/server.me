@@ -187,11 +187,12 @@ const CASES = [
   { label: "host terminates", path: "/booking/host/terminate", who: () => HT, tpls: [13, 14, 15], refund: true },
   { label: "admin cancels", path: "/booking/admin/cancel", who: () => AT, tpls: [32, 33, 31], refund: true },
   { label: "guest cancels inside the flexible window", path: "/booking/user/terminate", who: () => GT, tpls: [22, 20, 21], refund: true, startsIn: 20 },
-  { label: "guest cancels too late (no refund)", path: "/booking/user/terminate", who: () => GT, tpls: [22, 20, 21], refund: false, startsIn: 0 },
+  // inside the moderate 7-day window, before the check-in day (from then on only an admin can cancel)
+  { label: "guest cancels too late (no refund)", path: "/booking/user/terminate", who: () => GT, tpls: [22, 20, 21], refund: false, startsIn: 3, policy: { moderate: true } },
 ];
 for (const c of CASES) {
   test(`cancel — ${c.label}: status, refund, nights, recipients, no contact data`, async () => {
-    const L = await listing({ bookingType: { manual: false }, cancellationType: { flexible: true } });
+    const L = await listing({ bookingType: { manual: false }, cancellationType: c.policy || { flexible: true } });
     const b = await paidInstant(L, { startsIn: c.startsIn });
     reset();
     const r = await h.api("PATCH", c.path, { token: c.who(), body: { bookingId: b._id, reason: "test" } });

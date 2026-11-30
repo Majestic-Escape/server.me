@@ -80,12 +80,14 @@ test("a close interrupted before its refund was recorded is finished by maintena
   } finally {
     refunds().owe = original;
   }
-  assert.equal(r.status, 500);
+  // the cancel stands (the caller is told the refund is being checked), the refund is finished later
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.refundUnclear, true);
   const bk = await get(b._id);
   assert.equal(bk.status, "cancelled");
   assert.equal(bk.refundDecision, "full", "the decision was recorded with the close");
+  assert.equal(bk.closeSettledAt, undefined, "not finished yet");
   assert.equal(refundsAt(rp.id).length, 0);
-  // the nights are released by maintenance too
   await maintenance().run({ now: new Date(Date.now() + 10 * MIN) });
   assert.equal(refundsAt(rp.id).length, 1, "refunded by the reconciler");
   assert.equal(await BookingNight().countDocuments({ bookingId: b._id }), 0);

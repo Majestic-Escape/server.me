@@ -3,13 +3,12 @@
 // (double click, callback + webhook, retry, two tabs) can never both apply
 // the same transition; the loser simply observes the state the winner left.
 //
-//   Payment:  created ──▶ paid ──▶ refund initiated ──▶ refunded
-//                 └──▶ failed              └──(Razorpay error)──▶ paid
+//   Payment:  created ──▶ paid ──▶ refunded        (refunds: services/refunds.js)
+//                 └──▶ failed (retired; a late capture on it is recorded and refunded)
 //   Booking:  paymentStatus unpaid ──▶ paid ──▶ refunded
 //
 // Amounts are integer paise end to end (services/pricing.js).
 const crypto = require("crypto");
-const mongoose = require("mongoose");
 const Booking = require("../models/Booking");
 const Payment = require("../models/Payment");
 const ListingProperty = require("../models/ListingProperty");
@@ -17,6 +16,8 @@ const { getRazorpay } = require("./razorpayClient");
 const { quoteStay } = require("./pricing");
 const inventory = require("./inventory");
 const attention = require("./attention");
+const cancellationPolicy = require("./cancellationPolicy");
+const refunds = require("./refunds");
 
 class PaymentError extends Error {
   constructor(status, code, message, extra = {}) {
@@ -228,14 +229,91 @@ function verifySignature({ orderId, paymentId, signature }) {
   return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
+// Money that cannot go to a live booking (owner rule 2026-11-30): it landed
+// after the booking closed (cancelled or declined while the guest was still
+// paying, a webhook arriving late), after the checkout hold lapsed, on an
+// order we had retired, or as a second payment. The booking stays closed (a
+// lapsed hold closes now), its nights stay free, and the payment is owed back
+// in full; the caller settles it and tells the guest
+// (services/bookingClosure.js#settleLateCapture). Returns lateCapture:
+// "closed" (the booking cannot go ahead) or "extra" (it stands, or still
+// waits, on another payment).
+const CAPTURE_GRACE_MS = 60_000; // gateway / network latency around the hold's end
+const UNFINISHED_AFTER_MS = 60_000; // a payment recorded this long ago with nothing done after it was interrupted
+const TERMINAL = ["rejected", "cancelled"];
+const holdLapsed = (booking, capturedMs) => !!booking.holdExpiresAt && capturedMs > new Date(booking.holdExpiresAt).getTime() + CAPTURE_GRACE_MS;
+const linkedTo = (booking, payment) => !!booking && !!booking.payment && String(booking.payment._id || booking.payment) === String(payment._id);
+
+async function lateCapture({ paymentRow, capturedMs, source }) {
+  const now = new Date();
+  let booking = await Booking.findById(paymentRow.bookingId);
+  // the money is the booking's own (another path gave it to the booking meanwhile): nothing to give back
+  if (booking && booking.paymentStatus === "paid" && linkedTo(booking, paymentRow)) {
+    return { payment: paymentRow, booking, alreadyProcessed: true, source, lateCapture: null, paymentRowId: paymentRow._id };
+  }
+  let closed = !!booking && TERMINAL.includes(booking.status);
+  if (booking && !closed && booking.paymentStatus !== "paid" && holdLapsed(booking, capturedMs)) {
+    const r = await Booking.updateOne(
+      { _id: booking._id, status: booking.status, paymentStatus: booking.paymentStatus },
+      { $set: { status: "cancelled", closedReason: "hold_expired", closedAt: now, holdExpiresAt: null, updatedAt: now } },
+    );
+    closed = r.modifiedCount === 1;
+    if (!closed) {
+      // it changed meanwhile: judge it as it is now
+      booking = await Booking.findById(booking._id);
+      closed = !!booking && TERMINAL.includes(booking.status);
+    }
+  }
+  if (booking && closed && booking.paymentStatus !== "paid") {
+    // the money belongs to this booking (the guest sees it there); it is never marked paid
+    await Booking.updateOne({ _id: booking._id, $or: [{ payment: null }, { payment: { $exists: false } }] }, { $set: { payment: paymentRow._id } });
+    await inventory.releaseNights(booking._id);
+  }
+  await refunds.owe(paymentRow._id, { reason: closed ? "late_capture" : "extra_payment", now });
+  console.error("[payments] payment cannot go to a live booking; refund owed", { bookingId: String(paymentRow.bookingId), paymentId: paymentRow.paymentId, closed, source });
+  return { payment: paymentRow, booking: booking ? await Booking.findById(booking._id) : null, alreadyProcessed: false, source, lateCapture: closed ? "closed" : "extra", paymentRowId: paymentRow._id };
+}
+
+// The same Razorpay payment reported again (callback + webhook, redelivery,
+// retry): report what was recorded. One exception: a payment recorded as paid
+// whose next step never ran (the function was stopped between the two writes)
+// is finished now, once it is clearly not still in flight elsewhere.
+async function recordedAlready(payment, rp, { capturedMs = Date.now(), source } = {}) {
+  if (payment.paymentId !== rp.id || !["paid", "refund initiated", "refunded"].includes(payment.status)) return null;
+  const booking = await Booking.findById(payment.bookingId);
+  const unfinished =
+    payment.status === "paid" &&
+    !payment.refundDue &&
+    !(booking && (linkedTo(booking, payment) || booking.needsAttention)) &&
+    payment.paidAt &&
+    Date.now() - new Date(payment.paidAt).getTime() > UNFINISHED_AFTER_MS;
+  if (unfinished) {
+    console.error("[payments] finishing a payment whose processing was interrupted", { bookingId: String(payment.bookingId), paymentId: payment.paymentId });
+    return { ...(await applyToBooking(payment, rp, { orderId: payment.orderId, capturedMs: Math.min(capturedMs, new Date(payment.paidAt).getTime()), source })), repaired: true };
+  }
+  await attention.retryAlert(booking);
+  const due = payment.refundDue && payment.refundDue.reason;
+  // (a path still finishing it elsewhere is judged from the booking: closed, or standing on other money)
+  const late = due === "late_capture" ? "closed" : due === "extra_payment" ? "extra" : booking && !linkedTo(booking, payment) && TERMINAL.includes(booking.status) ? "closed" : booking && booking.paymentStatus === "paid" && !linkedTo(booking, payment) ? "extra" : null;
+  return { payment, booking, alreadyProcessed: true, lateCapture: late, paymentRowId: payment._id };
+}
+
 // Records a successful Razorpay payment for an order. Idempotent: the same
-// payment applied twice (callback + webhook, retries) is a no-op; a
-// different payment for an already-paid order is refused.
-async function applyPaymentSuccess({ orderId, razorpayPayment, paymentMethod, source }) {
+// payment applied twice (callback + webhook, retries) is a no-op. capturedAt:
+// when Razorpay captured it (the webhook's event time; the callback's is now).
+async function applyPaymentSuccess({ orderId, razorpayPayment, paymentMethod, source, capturedAt }) {
   const payment = await Payment.findOne({ orderId });
   if (!payment) throw new PaymentError(404, "ORDER_NOT_FOUND", "Order not found");
-
+  const capturedMs = Math.min(Date.now(), capturedAt instanceof Date && !Number.isNaN(capturedAt.getTime()) ? capturedAt.getTime() : Date.now());
   const rp = razorpayPayment;
+
+  // The same payment reported again is judged before the capture checks: once
+  // refunded, Razorpay no longer reports it as captured.
+  if (rp && payment.paymentId && payment.paymentId === rp.id && rp.order_id === orderId) {
+    const replay = await recordedAlready(payment, rp, { capturedMs, source });
+    if (replay) return replay;
+  }
+
   const mismatch =
     !rp ||
     rp.order_id !== orderId ||
@@ -250,11 +328,34 @@ async function applyPaymentSuccess({ orderId, razorpayPayment, paymentMethod, so
   }
 
   if (payment.status !== "created") {
-    if (payment.status === "paid" && payment.paymentId === rp.id) {
-      const booking = await Booking.findById(payment.bookingId);
-      await attention.retryAlert(booking);
-      return { payment, booking, alreadyProcessed: true };
+    const replay = await recordedAlready(payment, rp, { capturedMs, source });
+    if (replay) return replay;
+    const method = paymentMethod || rp.method || "unknown";
+    if (payment.status === "failed" && !payment.paymentId) {
+      // an order we had retired was paid after all: record the money, give it back
+      const claimed = await Payment.findOneAndUpdate(
+        { _id: payment._id, status: "failed", paymentId: null },
+        { $set: { status: "paid", paymentId: rp.id, paymentMethod: method, razorpayStatus: rp.status, paidAt: new Date() } },
+        { new: true },
+      );
+      if (claimed) return lateCapture({ paymentRow: claimed, capturedMs, source });
+    } else if (payment.paymentId && payment.paymentId !== rp.id) {
+      // a second payment for one order (Razorpay normally prevents it): its own row, given back
+      let extra;
+      try {
+        extra = await Payment.create({ orderId: `${orderId}#${rp.id}`, paymentId: rp.id, amount: Number(rp.amount), currency: rp.currency || "INR", status: "paid", bookingId: payment.bookingId, propertyId: payment.propertyId, paymentMethod: method, razorpayStatus: rp.status, paidAt: new Date() });
+      } catch (err) {
+        if (!inventory.isDuplicateKeyError(err)) throw err;
+        const again = await Payment.findOne({ paymentId: rp.id });
+        const replayed = again && (await recordedAlready(again, rp, { capturedMs, source }));
+        if (replayed) return replayed;
+        throw err;
+      }
+      return lateCapture({ paymentRow: extra, capturedMs, source });
     }
+    const current = await Payment.findById(payment._id);
+    const raced = current && (await recordedAlready(current, rp, { capturedMs, source }));
+    if (raced) return raced;
     throw new PaymentError(409, "PAYMENT_STATE", `Order is ${payment.status}`);
   }
 
@@ -274,19 +375,28 @@ async function applyPaymentSuccess({ orderId, razorpayPayment, paymentMethod, so
   if (!updated) {
     // Lost the race to the other path (callback vs webhook).
     const current = await Payment.findById(payment._id);
-    if (current && current.status === "paid" && current.paymentId === rp.id) {
-      const booking = await Booking.findById(current.bookingId);
-      await attention.retryAlert(booking);
-      return { payment: current, booking, alreadyProcessed: true };
-    }
+    const replay = current && (await recordedAlready(current, rp, { capturedMs, source }));
+    if (replay) return replay;
     throw new PaymentError(409, "PAYMENT_STATE", `Order is ${current ? current.status : "unknown"}`);
   }
+  return applyToBooking(updated, rp, { orderId, capturedMs, source });
+}
 
+// The step after the payment row says "paid": the money goes to its booking,
+// or (closed, already paid, hold lapsed) is owed back.
+async function applyToBooking(updated, rp, { orderId, capturedMs, source }) {
   const booking = await Booking.findById(updated.bookingId);
-  if (!booking) throw new PaymentError(404, "BOOKING_NOT_FOUND", "Booking not found");
-  const listing = await ListingProperty.findById(booking.propertyId).select("bookingType basePrice").lean();
+  // Closed, already paid, or the hold lapsed before Razorpay captured: no booking for this money.
+  if (!booking || TERMINAL.includes(booking.status) || booking.paymentStatus === "paid" || holdLapsed(booking, capturedMs)) {
+    return lateCapture({ paymentRow: updated, capturedMs, source });
+  }
+  const listing = await ListingProperty.findById(booking.propertyId).select("bookingType basePrice checkinTime").lean();
   const manual = !!(listing && listing.bookingType && listing.bookingType.manual);
   const nextStatus = manual ? "pending" : "confirmed";
+  // A request waits for the host until its deadline (services/requestExpiry.js),
+  // counted from when the host can first hear of it: now.
+  const paidNow = new Date();
+  const deadline = manual && booking.status === "pending" ? cancellationPolicy.requestDeadline(booking, listing, paidNow) : null;
   const nights = inventory.nightsBetween(booking.checkIn, booking.checkOut);
 
   // The captured amount must be the server's quote for the stay. Orders
@@ -315,8 +425,10 @@ async function applyPaymentSuccess({ orderId, razorpayPayment, paymentMethod, so
     return { payment: updated, booking: flagged, alreadyProcessed: false, source, needsAttention: "amount_mismatch" };
   }
 
-  await Booking.findOneAndUpdate(
-    { _id: booking._id, paymentStatus: "unpaid" },
+  // Conditional on the booking being exactly as read: one cancelled (or paid
+  // through another order) in between does not come back to life.
+  const applied = await Booking.findOneAndUpdate(
+    { _id: booking._id, paymentStatus: "unpaid", status: booking.status },
     {
       $set: {
         paymentStatus: "paid",
@@ -324,9 +436,12 @@ async function applyPaymentSuccess({ orderId, razorpayPayment, paymentMethod, so
         status: booking.status === "pending" ? nextStatus : booking.status,
         holdExpiresAt: null,
         updatedAt: new Date(),
+        ...(deadline ? { requestExpiresAt: deadline, requestRemindAt: cancellationPolicy.requestReminderAt(paidNow, deadline) } : {}),
       },
     },
+    { new: true },
   );
+  if (!applied) return lateCapture({ paymentRow: updated, capturedMs, source });
 
   const secured = await inventory.securePermanent({ propertyId: booking.propertyId, bookingId: booking._id, nights });
   if (!secured.ok) {
@@ -347,87 +462,11 @@ async function applyPaymentSuccess({ orderId, razorpayPayment, paymentMethod, so
   return { payment: updated, booking: fresh, alreadyProcessed: false, source };
 }
 
-// Refunds the captured pay-in of a booking exactly once (full amount, as the
-// existing flows do). Returns { refunded, already, payment, refund }.
-async function refundBookingPayment({ booking, reason }) {
-  const bookingId = new mongoose.Types.ObjectId(String(booking._id));
-  const now = new Date();
-  const payment = await Payment.findOneAndUpdate(
-    { bookingId, paymentType: "pay-in", status: "paid", paymentId: { $ne: null } },
-    { $set: { status: "refund initiated", refundInitiatedAt: now } },
-    { new: true },
-  );
-  if (!payment) {
-    const existing = await Payment.findOne({ bookingId, paymentType: { $in: ["pay-in", "refunded"] } }).sort({ createdAt: -1 });
-    if (!existing) return { refunded: false, reason: "NO_PAYMENT" };
-    if (existing.status === "refunded") return { refunded: true, already: true, payment: existing };
-    if (existing.status === "refund initiated") {
-      throw new PaymentError(409, "REFUND_IN_PROGRESS", "A refund is already in progress for this booking");
-    }
-    return { refunded: false, reason: "NOT_PAID", payment: existing };
-  }
-
-  let refund;
-  try {
-    refund = await getRazorpay().payments.refund(payment.paymentId, {
-      amount: payment.amount,
-      // "optimum": instant where the guest's bank supports it (flat fee per
-      // refund, paid by us), otherwise Razorpay falls back to normal on its own.
-      speed: "optimum",
-      notes: { notes_key_1: "Full Refund", reason: reason || "" },
-      receipt: `Refund No. ${bookingId}`,
-    });
-    if (!refund || !refund.id) throw new Error("empty refund response");
-  } catch (err) {
-    // Nothing left the gateway: put the payment back so it can be retried.
-    await Payment.updateOne(
-      { _id: payment._id, status: "refund initiated" },
-      { $set: { status: "paid", refundInitiatedAt: null } },
-    );
-    // Never silent: ops are told (see attention.refundFailed).
-    await attention.refundFailed({ bookingId, paymentId: payment.paymentId, amountPaise: payment.amount, reason, gateway: err.error || err.message });
-    throw new PaymentError(502, "REFUND_FAILED", "Payment refund failed", {
-      gateway: err.error || err.message,
-    });
-  }
-
-  const finalize = () =>
-    Payment.updateOne(
-      { _id: payment._id, status: "refund initiated" },
-      {
-        $set: {
-          status: "refunded",
-          paymentType: "refunded",
-          refundId: refund.id,
-          refundAmount: refund.amount,
-          refundedAt: new Date(),
-        },
-      },
-    );
-  try {
-    await finalize();
-  } catch (err) {
-    // Money has been refunded at the gateway; the local record must follow.
-    console.error("[payments] CRITICAL refund recorded at gateway but not in DB; retrying", {
-      bookingId: String(bookingId),
-      paymentId: payment.paymentId,
-      refundId: refund.id,
-    });
-    await finalize();
-  }
-  await Booking.updateOne(
-    { _id: bookingId },
-    { $set: { paymentStatus: "refunded", refundAmount: refund.amount / 100, updatedAt: new Date() } },
-  );
-  return { refunded: true, already: false, payment, refund };
-}
-
 module.exports = {
   PaymentError,
   createOrderForBooking,
   verifySignature,
   applyPaymentSuccess,
-  refundBookingPayment,
   freshQuoteForBooking,
   quoteShape,
   UNVERIFIED_MESSAGE,

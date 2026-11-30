@@ -17,6 +17,8 @@ const {
   verifySignature,
   applyPaymentSuccess,
 } = require("../services/payments");
+const refunds = require("../services/refunds");
+const { settleLateCapture, publicRefund } = require("../services/bookingClosure");
 const authz = require("../middleware/authz");
 const { runPayoutCycle } = require("../services/payouts");
 const { isObjectId } = require("../middleware/validateObjectId");
@@ -157,18 +159,32 @@ exports.verifyPayment = async (req, res) => {
       razorpayPayment: rp,
       paymentMethod: paymentMethod || rp.method,
       source: "callback",
+      capturedAt: new Date(),
     });
+    // Money that could not go to a live booking: refunded now, and the guest
+    // is shown what actually happened to it (services/refunds.js).
+    let refund = null;
+    if (result.lateCapture) {
+      refund = result.alreadyProcessed ? refunds.view(await Payment.findById(result.paymentRowId).lean()) : await settleLateCapture(result);
+    }
+    const data = result.payment && typeof result.payment.toObject === "function" ? result.payment.toObject() : { ...result.payment };
+    delete data.refundDue; // internal retry bookkeeping
+    const now = result.booking && (await Booking.findById(result.booking._id).select("status paymentStatus needsAttention closedReason").lean());
     return res.status(200).json({
       success: true,
-      data: result.payment,
+      data,
       booking: {
-        _id: result.booking?._id,
-        status: result.booking?.status,
-        paymentStatus: result.booking?.paymentStatus,
-        needsAttention: result.booking?.needsAttention || null,
+        _id: now?._id,
+        status: now?.status,
+        paymentStatus: now?.paymentStatus,
+        needsAttention: now?.needsAttention || null,
+        closedReason: now?.closedReason || null,
       },
       alreadyProcessed: result.alreadyProcessed,
-      message: "Payment verified successfully",
+      lateCapture: !!result.lateCapture,
+      lateCaptureKind: result.lateCapture || null,
+      refund: publicRefund(refund),
+      message: result.lateCapture ? "Payment received, but it cannot go to a live booking; it is being refunded in full" : "Payment verified successfully",
     });
   } catch (error) {
     if (error instanceof PaymentError) {
@@ -461,7 +477,9 @@ exports.update = async (req, res) => {
       .update(rawBody)
       .digest("hex");
 
-    if (expectedSignature !== signature) {
+    const sigA = Buffer.from(expectedSignature);
+    const sigB = Buffer.from(String(signature));
+    if (sigA.length !== sigB.length || !crypto.timingSafeEqual(sigA, sigB)) {
       console.warn("❌ Invalid webhook signature");
       return res.status(400).json({ error: "Invalid signature" });
     }
@@ -503,16 +521,47 @@ exports.update = async (req, res) => {
 // is exactly-once with the browser's calls (notifications claims); whatever
 // still fails is retried by GET /booking/cron/notify-sweep.
 function notifyAfterWebhook(result) {
-  if (!result || result.alreadyProcessed || result.needsAttention || !result.booking) return;
-  const p = Promise.resolve(require("../services/bookingNotifications").deliverOutstanding(result.booking._id)).catch((err) =>
-    console.error("[webhook] booking notifications failed", err && err.message),
-  );
+  if (!result || result.alreadyProcessed || result.needsAttention) return;
+  let job;
+  // a payment that could not go to a live booking is refunded and the guest told
+  if (result.lateCapture) job = settleLateCapture(result);
+  else if (result.booking) job = require("../services/bookingNotifications").deliverOutstanding(result.booking._id);
+  else return;
+  const p = Promise.resolve(job).catch((err) => console.error("[webhook] booking follow-up failed", err && err.message));
   try {
     require("@vercel/functions").waitUntil(p);
   } catch {
     /* not on Vercel: the promise simply runs on */
   }
 }
+
+const PAY_IN_EVENTS = new Set(["payment.captured", "payment.authorized", "order.paid"]);
+
+// One pay-in event. A payment for an order this system did not create (a
+// payment link, another integration on the account) is not ours: ignored. One
+// it refuses (it does not match its order) is never silent: ops are told, and
+// it is not delivered again. Anything else (a database hiccup) propagates, so
+// the webhook answers non-2xx and Razorpay retries it.
+async function applyFromWebhook(payload, p, orderId) {
+  try {
+    notifyAfterWebhook(await applyPaymentSuccess({ orderId, razorpayPayment: p, paymentMethod: p.method, source: payload.event, capturedAt: eventTime(payload) }));
+  } catch (err) {
+    if (err instanceof PaymentError && err.code === "ORDER_NOT_FOUND") {
+      console.warn("[webhook] payment for an order this system did not create; ignored", { orderId, paymentId: p.id });
+      return;
+    }
+    if (err instanceof PaymentError && ["PAYMENT_MISMATCH", "PAYMENT_STATE"].includes(err.code)) {
+      console.error("[webhook] payment refused", { orderId, paymentId: p.id, code: err.code });
+      await require("../services/attention").paymentRefused({ orderId, paymentId: p.id, amountPaise: p.amount, code: err.code, message: err.message });
+      return;
+    }
+    throw err;
+  }
+}
+
+// When Razorpay says the event happened: a capture reported late is judged by
+// when it was captured, not by when the webhook reached us.
+const eventTime = (payload) => (Number(payload && payload.created_at) > 0 ? new Date(Number(payload.created_at) * 1000) : undefined);
 
 // Process webhook asynchronously
 async function processWebhookEvent(payload) {
@@ -539,17 +588,13 @@ async function processWebhookEvent(payload) {
       case "payment.captured":
       case "payment.authorized": {
         const p = payload?.payload?.payment?.entity;
-        if (p && p.order_id) {
-          notifyAfterWebhook(await applyPaymentSuccess({ orderId: p.order_id, razorpayPayment: p, paymentMethod: p.method, source: payload.event }));
-        }
+        if (p && p.order_id) await applyFromWebhook(payload, p, p.order_id);
         break;
       }
       case "order.paid": {
         const p = payload?.payload?.payment?.entity;
         const o = payload?.payload?.order?.entity;
-        if (p && (p.order_id || o?.id)) {
-          notifyAfterWebhook(await applyPaymentSuccess({ orderId: p.order_id || o.id, razorpayPayment: p, paymentMethod: p.method, source: payload.event }));
-        }
+        if (p && (p.order_id || o?.id)) await applyFromWebhook(payload, p, p.order_id || o.id);
         break;
       }
       case "payout.processed":
@@ -581,6 +626,8 @@ async function processWebhookEvent(payload) {
     }
   } catch (error) {
     console.error(`❌ Error processing ${payload.event}:`, error);
+    // a pay-in that failed for a passing reason is answered non-2xx, so Razorpay delivers it again
+    if (PAY_IN_EVENTS.has(payload.event)) throw error;
   }
 }
 

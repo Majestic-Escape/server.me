@@ -133,13 +133,16 @@ test("runbook steps 3→9 with traffic in every phase", async () => {
   // …and if the old ₹1 order is paid anyway (attacker kept the checkout open), it is queued, not honoured
   const cheap = h.razorpay().__registerPayment({ id: "pay_cheap_legacy", order_id: staleOrder1.id, amount: 100, currency: "INR", status: "captured", method: "upi" });
   r = await h.api("POST", "/payment/verify-payment", { token: BT, body: { razorpay_order_id: staleOrder1.id, razorpay_payment_id: cheap.id, razorpay_signature: h.signature(staleOrder1.id, cheap.id) } });
-  // the retired duplicate may be the one still open; whichever row is open behaves the same
-  if (r.status === 200) {
-    const lp = await Booking().findById(legacyPending._id).lean();
-    assert.equal(lp.paymentStatus, "unpaid");
-    assert.equal(lp.needsAttention, "amount_mismatch");
+  // the retired duplicate may be the one still open; either way the booking is never honoured at ₹1
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  const lp = await Booking().findById(legacyPending._id).lean();
+  assert.equal(lp.paymentStatus, "unpaid", "never marked paid");
+  if (r.body.lateCapture) {
+    // a retired order paid anyway: recorded and given back in full (owner rule 2026-11-30; it used to be refused and left untracked)
+    assert.equal(r.body.refund.status, "processed");
+    assert.equal(lp.status, "pending", "the booking itself is untouched");
   } else {
-    assert.equal(r.body.code, "PAYMENT_STATE", JSON.stringify(r.body));
+    assert.equal(lp.needsAttention, "amount_mismatch");
   }
 });
 

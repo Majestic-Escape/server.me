@@ -60,6 +60,40 @@ const paymentSchema = new mongoose.Schema({
   refundAmount: { type: Number, default: null },
   refundInitiatedAt: { type: Date, default: null },
   refundedAt: { type: Date, default: null },
+  // A refund owed for this captured payment (services/refunds.js): recorded
+  // once when its booking closes with a refund due, or when the payment landed
+  // on a booking that had already closed; then settled until done.
+  //   owed      - not accepted by Razorpay yet (a failed attempt keeps it owed)
+  //   pending   - Razorpay accepted it, the bank has not confirmed yet
+  //   processed - refunded
+  //   dismissed - settled outside the system by an admin
+  refundDue: {
+    type: new mongoose.Schema(
+      {
+        status: { type: String, enum: ["owed", "pending", "processed", "dismissed"] },
+        reason: String,
+        amountPaise: Number,
+        owedAt: Date,
+        attempts: { type: Number, default: 0 },
+        // times the bank returned an accepted refund (each re-issue costs a fee)
+        bounces: { type: Number, default: 0 },
+        nextAttemptAt: Date,
+        // one settler at a time: a lease, and the token of whoever holds it
+        lockedUntil: Date,
+        lockToken: String,
+        lastError: String,
+        checkedAt: Date,
+        processedAt: Date,
+        alertedAt: Date,
+        // the refund status the guest was last told; a later change is mailed once
+        guestToldStatus: String,
+        dismissedBy: String,
+        note: String,
+      },
+      { _id: false },
+    ),
+    default: undefined,
+  },
   createdAt: {
     type: Date,
     default: Date.now,

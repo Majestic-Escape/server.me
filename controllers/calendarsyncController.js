@@ -273,7 +273,12 @@ exports.cronSweep = async (req, res) => {
     const source = req.get("x-vercel-cron-schedule") ? "vercel_cron" : String(req.query.source || "external_clock").replace(/[^a-z0-9_-]/gi, "").slice(0, 30);
     if (full) await calendarSync.alertIfClockStale().catch((err) => console.error("[syncguard] clock alert failed", err.message));
     const summary = await calendarSync.runDue({ budgetMs: full ? 240_000 : 50_000, full, reason: full ? "daily_full" : "clock", source });
-    return res.json({ success: true, summary });
+    // The same clock drives booking upkeep (request deadlines, refunds owed):
+    // after the calendar work, bounded, and never able to fail the sweep.
+    const bookings = await require("../services/bookingMaintenance")
+      .run({ budgetMs: 10_000 })
+      .catch((err) => ({ error: err.message }));
+    return res.json({ success: true, summary, bookings });
   } catch (err) {
     return handle(res, err, "sweep");
   }

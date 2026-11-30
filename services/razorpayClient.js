@@ -16,12 +16,14 @@ function mockClient() {
   const payments = new Map();
   const refunds = new Map();
   let seq = 0;
-  const fail = { ordersCreate: false, paymentsRefund: false, paymentsFetch: false };
-  const calls = { ordersCreate: 0, paymentsFetch: 0, paymentsRefund: 0 };
+  const fail = { ordersCreate: false, paymentsRefund: false, paymentsFetch: false, refundsFetch: false };
+  const calls = { ordersCreate: 0, paymentsFetch: 0, paymentsRefund: 0, refundsFetch: 0 };
+  // refundStatus: what a new refund reports ("processed" = instant, "pending" = bank still processing)
+  const mock = { orders, payments, refunds, fail, calls, refundStatus: "processed" };
   return {
     key_id: process.env.RAZORPAY_KEY_ID || "rzp_test_mock",
     key_secret: process.env.RAZORPAY_KEY_SECRET || "mock_secret",
-    __mock: { orders, payments, refunds, fail, calls },
+    __mock: mock,
     orders: {
       async create({ amount, currency, receipt }) {
         calls.ordersCreate += 1;
@@ -51,12 +53,35 @@ function mockClient() {
         if (fail.paymentsRefund) throw new Error("mock: razorpay payments.refund failed");
         const p = payments.get(paymentId);
         if (!p) throw Object.assign(new Error("mock: payment not found"), { statusCode: 400 });
-        const already = [...refunds.values()].filter((r) => r.payment_id === paymentId).reduce((a, r) => a + r.amount, 0);
+        // like Razorpay: a refund the bank failed gives the money back, so it does not count
+        const already = [...refunds.values()].filter((r) => r.payment_id === paymentId && r.status !== "failed").reduce((a, r) => a + r.amount, 0);
         if (already + amount > p.amount) throw Object.assign(new Error("mock: refund exceeds payment"), { statusCode: 400 });
         const id = `rfnd_mock${String(++seq).padStart(6, "0")}`;
-        const refund = { id, entity: "refund", payment_id: paymentId, amount, status: "processed", speed_requested: speed };
+        const refund = { id, entity: "refund", payment_id: paymentId, amount, status: mock.refundStatus, speed_requested: speed, created_at: Math.floor(Date.now() / 1000) };
         refunds.set(id, refund);
-        return refund;
+        return { ...refund };
+      },
+      // GET /payments/:id/refunds — the live Majestic key is refused here (403,
+      // seen 2026-11-30), so the mock refuses it too: code must not depend on it
+      async fetchMultipleRefund() {
+        throw Object.assign(new Error("Access is forbidden"), { statusCode: 403, error: { code: "BAD_REQUEST_ERROR", description: "Access is forbidden" } });
+      },
+      async fetchRefund(paymentId, refundId) {
+        calls.refundsFetch += 1;
+        if (fail.refundsFetch) throw new Error("mock: razorpay refund fetch failed");
+        const r = refunds.get(refundId);
+        if (!r || r.payment_id !== paymentId) throw Object.assign(new Error("mock: refund not found"), { statusCode: 400 });
+        return { ...r };
+      },
+    },
+    // the SDK's raw request layer: GET /refunds?payment_id= (allowed for the live key)
+    api: {
+      async get({ url, data = {} }) {
+        if (url !== "/refunds") throw Object.assign(new Error(`mock: GET ${url} not mocked`), { statusCode: 400 });
+        calls.refundsFetch += 1;
+        if (fail.refundsFetch) throw new Error("mock: razorpay refunds fetch failed");
+        const items = [...refunds.values()].filter((r) => !data.payment_id || r.payment_id === data.payment_id).map((r) => ({ ...r }));
+        return { entity: "collection", count: items.length, items };
       },
     },
     // Test helper: register a payment as Razorpay would report it.

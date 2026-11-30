@@ -81,6 +81,20 @@ const bookingSchema = new mongoose.Schema({
     default: false,
   },
   refundAmount: Number,
+  // How a closed booking closed: guest_cancelled | request_withdrawn |
+  // request_expired | host_declined | host_cancelled | admin_cancelled |
+  // hold_cancelled | hold_expired (a payment landed after the checkout hold
+  // lapsed). The money side lives on the payment (Payment.refundDue).
+  closedReason: { type: String, default: undefined },
+  closedAt: { type: Date, default: undefined },
+  // Decided in the same write as the close: "full" refund due, or "none".
+  // Lets booking maintenance finish a close that stopped half-way.
+  refundDecision: { type: String, default: undefined },
+  // Request-to-book: the host answers by this time or the request expires
+  // with a full refund (services/cancellationPolicy.js#requestDeadline).
+  requestExpiresAt: { type: Date, default: undefined },
+  // ...and is reminded once at this time (services/requestExpiry.js#remindDue).
+  requestRemindAt: { type: Date, default: undefined },
   // --- Batch S: server-authoritative fields ---
   // The quote the customer confirmed, in integer paise. Razorpay orders are
   // created from a *fresh* quote which must equal this; otherwise the customer
@@ -113,6 +127,8 @@ const bookingSchema = new mongoose.Schema({
     paidAt: { type: Date, default: null },
     confirmedAt: { type: Date, default: null },
     attentionAt: { type: Date, default: null },
+    // a request's "please answer" reminder to the host went out
+    requestReminderAt: { type: Date, default: null },
     // "<flow>:<recipient>" of every e-mail already delivered, so a retried
     // step never mails the same person twice (services/bookingNotifications.js).
     sent: { type: [String], default: [] },

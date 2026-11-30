@@ -11,8 +11,18 @@ const DEFAULT_SENDER = {
 // Reserved names (RFC 2606/6761) can never receive mail. Staging and tests use them and share
 // the production Brevo key, so sending would only burn the daily quota (it ran out on 2026-11-28).
 const RESERVED_DOMAIN = /(^|\.)(invalid|test|example|localhost)$|^example\.(com|net|org)$/i;
+// Staging only (never set in production): EMAIL_ALLOWLIST="a@x.com,*@y.com"
+// sends real mail to those recipients alone; everyone else is skipped like a
+// reserved domain, so test traffic can never reach a real person.
+function notAllowListed(email) {
+  if (process.env.EMAIL_ALLOWLIST === undefined) return false; // not set (production): no allowlist
+  const rules = String(process.env.EMAIL_ALLOWLIST).split(",").map((r) => r.trim().toLowerCase()).filter(Boolean);
+  if (!rules.length) return true; // set but empty: a safety net fails closed
+  const e = String(email || "").trim().toLowerCase();
+  return !rules.some((r) => (r.startsWith("*@") ? e.endsWith(r.slice(1)) : e === r));
+}
 function isUndeliverable(email) {
-  return RESERVED_DOMAIN.test(String(email || "").split("@").pop().trim());
+  return RESERVED_DOMAIN.test(String(email || "").split("@").pop().trim()) || notAllowListed(email);
 }
 function skipUndeliverable(recipientEmail) {
   console.log("Email skipped, reserved test domain:", { recipient: recipientEmail });

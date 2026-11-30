@@ -5,9 +5,10 @@
 const fs = require("fs");
 const path = require("path");
 const jwt = require("jsonwebtoken");
-const { sendEmail } = require("../utils/sendEmail");
+const { sendEmail, sendHostNotification } = require("../utils/sendEmail");
 const { changeToUpperCase } = require("../utils/convertToUpperCase");
-const { paramsToObject } = require("../utils/paramsObject");
+const { paramsToObject, stayDate } = require("../utils/paramsObject");
+const refunds = require("./refunds");
 const generateInvoiceHTML = require("../utils/generateInvoiceHTML");
 const generateInvoicePDF = (html) => require("../utils/generateInvoicePDF")(html); // Batch P: lazy (puppeteer + chromium)
 const { generateBookingGuestListHTML } = require("../utils/generateBookingGuestList");
@@ -15,6 +16,17 @@ const { calTax } = require("../utils/tax");
 const Booking = require("../models/Booking");
 const Payment = require("../models/Payment");
 
+// Brevo booking templates, v2 (2026-11-30): the same mails, carrying the
+// actual refund outcome (params.refundText), the host contact on the guest's
+// confirmation, no "message the host" (messaging is off), no blank contact
+// lines and no promise of a PDF that is not attached. Old id -> v2 id; the old
+// templates are left untouched for any code still running on them.
+const TEMPLATE_V2 = { 8: 54, 10: 55, 11: 56, 13: 57, 14: 58, 15: 59, 16: 60, 17: 61, 19: 62, 20: 63, 21: 64, 22: 65, 31: 66, 32: 67, 33: 68, 34: 69, 35: 70, 42: 71 };
+const tpl = (id) => TEMPLATE_V2[id] || id;
+// (tests) the template a sent id stands for
+const logicalTemplate = (id) => Number(Object.keys(TEMPLATE_V2).find((k) => TEMPLATE_V2[k] === Number(id)) || id);
+
+const TERMINAL_STATUSES = ["rejected", "cancelled"];
 const adminEmails = () =>
   String(process.env.ADMIN_EMAIL || "")
     .split(",")
@@ -76,10 +88,13 @@ async function deliver(booking, flow, items) {
     items.map(async (it) => {
       const key = `${flow}:${it.key}`;
       if (sent.has(key)) return;
+      if (!it.to) return;
       try {
-        await sendEmail(it.to, it.templateId, it.params, it.attachments || []);
+        // a template mail, or a plain server-built one (`notification`)
+        if (it.notification) await sendHostNotification(it.to, it.notification.firstName, it.notification.message, it.notification);
+        else await sendEmail(it.to, it.templateId, it.params, it.attachments || []);
       } catch (err) {
-        failed.push(`${it.templateId}->${it.key}: ${err.message}`);
+        failed.push(`${it.templateId || "notification"}->${it.key}: ${err.message}`);
         return;
       }
       try {
@@ -137,9 +152,9 @@ async function notifyPaid(booking, payment, { manual }) {
     // pending host approval: no contact details, no street
     const p = names(booking);
     await deliver(booking, "paid", [
-      { key: "host", to: booking.hostId.email, templateId: 8, params: p.host },
+      { key: "host", to: booking.hostId.email, templateId: tpl(8), params: p.host },
       ...adminItems(9, p.admin),
-      { key: "guest", to: booking.userId.email, templateId: 42, params: p.guest },
+      { key: "guest", to: booking.userId.email, templateId: tpl(42), params: p.guest },
     ]);
     return;
   }
@@ -149,8 +164,8 @@ async function notifyPaid(booking, payment, { manual }) {
   const { invoiceAttachment, guestListOnlyAttachment, cleanup } = await buildAttachments(booking, payment);
   try {
     await deliver(booking, "paid", [
-      { key: "host", to: booking.hostId.email, templateId: 34, params: p.host, attachments: guestListOnlyAttachment },
-      { key: "guest", to: booking.userId.email, templateId: 35, params: p.guest, attachments: invoiceAttachment },
+      { key: "host", to: booking.hostId.email, templateId: tpl(34), params: p.host, attachments: guestListOnlyAttachment },
+      { key: "guest", to: booking.userId.email, templateId: tpl(35), params: p.guest, attachments: invoiceAttachment },
       ...adminItems(36, p.admin),
     ]);
   } finally {
@@ -193,8 +208,8 @@ async function notifyHostConfirmed(booking, payment) {
     const { invoiceAttachment, guestListOnlyAttachment, cleanup } = await buildAttachments(booking, payment);
     try {
       await deliver(booking, "confirmed", [
-        { key: "guest", to: booking.userId.email, templateId: 10, params: p.guest, attachments: invoiceAttachment },
-        { key: "host", to: booking.hostId.email, templateId: 19, params: p.host, attachments: guestListOnlyAttachment },
+        { key: "guest", to: booking.userId.email, templateId: tpl(10), params: p.guest, attachments: invoiceAttachment },
+        { key: "host", to: booking.hostId.email, templateId: tpl(19), params: p.host, attachments: guestListOnlyAttachment },
         ...adminItems(18, p.admin),
       ]);
     } finally {
@@ -209,37 +224,171 @@ async function notifyInstantConfirmed(booking) {
   await scheduleReviewEmails(booking);
 }
 
-// Cancellation flows (template ids unchanged).
-async function notifyHostRejected(booking) {
-  const p = names(booking);
+// Cancellation flows. ctx = { refund: refunds.view() | null, paid }: every
+// mail says what actually happened to the money (refundText), never a
+// promise the system did not keep.
+function withRefund(p, ctx) {
+  if (!ctx) return p;
+  const status = ctx.refund ? ctx.refund.status : ctx.paid ? "none" : "unpaid";
+  const amount = ctx.refund ? (Number(ctx.refund.amountPaise) / 100).toLocaleString("en-IN") : "";
+  const one = (params, audience) => ({ ...params, refundStatus: status, refundAmount: amount, refundText: refunds.refundText(ctx.refund, audience, { paid: ctx.paid, unclear: ctx.unclear }) });
+  return { ...p, guest: one(p.guest, "guest"), host: one(p.host, "host"), admin: one(p.admin, "admin") };
+}
+async function notifyHostRejected(booking, ctx) {
+  const p = withRefund(names(booking), ctx);
   await deliver(booking, "rejected", [
-    { key: "guest", to: booking.userId.email, templateId: 11, params: p.guest },
-    ...adminItems(16, p.admin),
-    { key: "host", to: booking.hostId.email, templateId: 17, params: p.host },
+    { key: "guest", to: booking.userId.email, templateId: tpl(11), params: p.guest },
+    ...adminItems(tpl(16), p.admin),
+    { key: "host", to: booking.hostId.email, templateId: tpl(17), params: p.host },
   ]);
 }
-async function notifyAdminCancelled(booking) {
-  const p = names(booking);
+async function notifyAdminCancelled(booking, ctx) {
+  const p = withRefund(names(booking), ctx);
   await deliver(booking, "admin-cancelled", [
-    { key: "guest", to: booking.userId.email, templateId: 32, params: p.guest },
-    ...adminItems(31, p.admin),
-    { key: "host", to: booking.hostId.email, templateId: 33, params: p.host },
+    { key: "guest", to: booking.userId.email, templateId: tpl(32), params: p.guest },
+    ...adminItems(tpl(31), p.admin),
+    { key: "host", to: booking.hostId.email, templateId: tpl(33), params: p.host },
   ]);
 }
-async function notifyHostTerminated(booking) {
-  const p = names(booking);
+async function notifyHostTerminated(booking, ctx) {
+  const p = withRefund(names(booking), ctx);
   await deliver(booking, "host-terminated", [
-    { key: "guest", to: booking.userId.email, templateId: 13, params: p.guest },
-    { key: "host", to: booking.hostId.email, templateId: 14, params: p.host },
-    ...adminItems(15, p.admin),
+    { key: "guest", to: booking.userId.email, templateId: tpl(13), params: p.guest },
+    { key: "host", to: booking.hostId.email, templateId: tpl(14), params: p.host },
+    ...adminItems(tpl(15), p.admin),
   ]);
 }
-async function notifyUserTerminated(booking) {
-  const p = names(booking);
+async function notifyUserTerminated(booking, ctx) {
+  const p = withRefund(names(booking), ctx);
   await deliver(booking, "user-terminated", [
-    { key: "guest", to: booking.userId.email, templateId: 22, params: p.guest },
-    { key: "host", to: booking.hostId.email, templateId: 20, params: p.host },
-    ...adminItems(21, p.admin),
+    { key: "guest", to: booking.userId.email, templateId: tpl(22), params: p.guest },
+    { key: "host", to: booking.hostId.email, templateId: tpl(20), params: p.host },
+    ...adminItems(tpl(21), p.admin),
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// Plain server-built mails for the request deadline and for money that
+// arrived after a booking closed (no Brevo template: versioned with the code).
+// ---------------------------------------------------------------------------
+const istDeadline = (d) => `${new Date(d).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit", timeZone: "Asia/Kolkata" })} IST`;
+function facts(booking) {
+  return {
+    id: String(booking._id),
+    title: (booking.propertyId && booking.propertyId.title) || "your stay",
+    from: stayDate(booking.checkIn),
+    to: stayDate(booking.checkOut),
+    guestFirst: firstName(booking.userId, "your guest"),
+    hostFirst: firstName(booking.hostId, "the host"),
+  };
+}
+const hostLink = () => ({ ctaUrl: `${baseUrl()}/host/dashboard/bookings`, ctaLabel: "Open your bookings" });
+const adminNote = (booking, f, text) => adminEmails().map((email) => ({ key: `admin:${email}`, to: email, notification: { firstName: "Admin", subject: text.subject, message: `Booking ${f.id}: ${f.title}, ${f.from} to ${f.to}, guest ${fullName(booking.userId)}, host ${fullName(booking.hostId)}.\n\n${text.message}` } }));
+
+async function notifyRequestExpired(booking, ctx) {
+  const f = facts(booking);
+  const deadline = booking.requestExpiresAt ? istDeadline(booking.requestExpiresAt) : "the deadline";
+  await deliver(booking, "request-expired", [
+    {
+      key: "guest",
+      to: booking.userId.email,
+      notification: {
+        firstName: firstName(booking.userId, "there"),
+        subject: `Your request for ${f.title} expired`,
+        message: `Your request to stay at ${f.title} from ${f.from} to ${f.to} expired because ${f.hostFirst} didn't reply in time.\n\n${refunds.refundText(ctx.refund, "guest", { paid: ctx.paid, unclear: ctx.unclear })}\n\nYou can look for another stay on Majestic Escape. Booking ID ${f.id}.`,
+      },
+    },
+    {
+      key: "host",
+      to: booking.hostId.email,
+      notification: {
+        firstName: firstName(booking.hostId, "there"),
+        subject: `A booking request for ${f.title} expired`,
+        message: `The request from ${f.guestFirst} to stay at ${f.title} from ${f.from} to ${f.to} expired because it wasn't answered by ${deadline}. ${refunds.refundText(ctx.refund, "host", { paid: ctx.paid, unclear: ctx.unclear })} The dates are open again.\n\nAnswering requests within 24 hours keeps guests happy and your listing visible. Booking ID ${f.id}.`,
+        ...hostLink(),
+      },
+    },
+    ...adminNote(booking, f, { subject: `Request expired unanswered: booking ${f.id}`, message: `The host did not answer by ${deadline}. ${refunds.refundText(ctx.refund, "admin", { paid: ctx.paid, unclear: ctx.unclear })}` }),
+  ]);
+}
+
+async function notifyRequestReminder(booking) {
+  const f = facts(booking);
+  await deliver(booking, "request-reminder", [
+    {
+      key: "host",
+      to: booking.hostId.email,
+      notification: {
+        firstName: firstName(booking.hostId, "there"),
+        subject: `Please respond to ${f.guestFirst}'s request for ${f.title}`,
+        message: `${f.guestFirst} asked to stay at ${f.title} from ${f.from} to ${f.to} and has already paid. Please accept or decline by ${istDeadline(booking.requestExpiresAt)}.\n\nIf you don't respond by then, the request expires and the guest is refunded in full. Booking ID ${f.id}.`,
+        ...hostLink(),
+      },
+    },
+  ]);
+}
+
+// An admin moved a booking (bookingController.modifyBooking): the guest and the
+// host get the new dates, the admins template 40, the previous host (a move to
+// another host's listing) a short note. A unique flow per change: every change is told.
+async function notifyDatesChanged(booking, before) {
+  const f = facts(booking);
+  const sameTitle = !before.title || before.title === f.title;
+  const was = `${stayDate(before.checkIn)} to ${stayDate(before.checkOut)}${sameTitle ? "" : ` at ${before.title}`}`;
+  const people = `${booking.adults || 0} adult${booking.adults === 1 ? "" : "s"}${booking.children ? ` and ${booking.children} child${booking.children === 1 ? "" : "ren"}` : ""}`;
+  const items = [
+    {
+      key: "guest",
+      to: booking.userId.email,
+      notification: {
+        firstName: firstName(booking.userId, "there"),
+        subject: `New dates for your stay at ${f.title}`,
+        message: `Our team has changed your booking. Your new dates are ${f.from} to ${f.to} at ${f.title} (before: ${was}), for ${people}. What you paid stays the same.\n\nIf these dates don't work for you, write to info@majesticescape.in. Booking ID ${f.id}.`,
+      },
+    },
+    {
+      key: "host",
+      to: booking.hostId.email,
+      notification: {
+        firstName: firstName(booking.hostId, "there"),
+        subject: `New dates for a booking at ${f.title}`,
+        message: `Our team has changed a booking at ${f.title}. The new dates are ${f.from} to ${f.to} (before: ${was}), for ${f.guestFirst}, ${people}. Your calendar already shows the new dates. Booking ID ${f.id}.`,
+        ...hostLink(),
+      },
+    },
+    ...adminItems(40, names(booking).admin),
+  ];
+  if (before.hostId && String(before.hostId) !== String(booking.hostId && booking.hostId._id)) {
+    const previous = await require("../models/User").findById(before.hostId).select("email firstName").lean();
+    if (previous && previous.email) {
+      items.push({ key: "previous-host", to: previous.email, notification: { firstName: firstName(previous, "there"), subject: `A booking moved to another stay`, message: `Our team moved booking ${f.id} (${was}) to another stay. Those dates are open on your calendar again.` } });
+    }
+  }
+  // one flow per change (its time), so a retry of the same change never mails twice
+  await deliver(booking, `dates-changed-${new Date(booking.datesChangedAt || booking.updatedAt || Date.now()).getTime()}`, items);
+}
+
+const CLOSED_PHRASE = { hold_expired: "expired (the time to complete payment had run out)", rejected: "been declined" };
+// ctx.kind: "closed" (the booking cannot go ahead) | "extra" (a second payment; the booking is unaffected)
+async function notifyLateCapture(booking, ctx) {
+  const f = facts(booking);
+  const amount = refunds.rupees(ctx.amountPaise);
+  const closed = ctx.kind !== "extra";
+  const phrase = CLOSED_PHRASE[booking.closedReason] || CLOSED_PHRASE[booking.status] || "been cancelled";
+  const guestMessage = closed
+    ? `We received your payment of ${amount} for ${f.title} (${f.from} to ${f.to}), but this booking had already ${phrase} before the payment came through, so it can't go ahead.\n\n${refunds.refundText(ctx.refund, "guest")}\n\nIf you'd still like to stay, please book again. Booking ID ${f.id}.`
+    : `We received an extra payment of ${amount} for your booking at ${f.title} (${f.from} to ${f.to}). Your booking is not affected, and this extra payment is being returned in full.\n\n${refunds.refundText(ctx.refund, "guest")}\n\nBooking ID ${f.id}.`;
+  // one flow per payment: a booking can (rarely) receive more than one stray payment
+  await deliver(booking, `late-capture-${ctx.paymentId || "payment"}`, [
+    {
+      key: "guest",
+      to: booking.userId.email,
+      notification: { firstName: firstName(booking.userId, "there"), subject: closed ? `Your payment for ${f.title} is being refunded` : `Your extra payment for ${f.title} is being refunded`, message: guestMessage },
+    },
+    ...adminNote(booking, f, {
+      subject: closed ? `Payment after the booking closed: booking ${f.id}` : `Extra payment refunded: booking ${f.id}`,
+      message: `${closed ? `A payment of ${amount} (payment ${ctx.paymentId || "-"}) landed after the booking had closed (${booking.closedReason || booking.status}). The booking stays closed and its nights stay free.` : `An extra payment of ${amount} (payment ${ctx.paymentId || "-"}) arrived for this booking. The booking is unaffected.`} ${refunds.refundText(ctx.refund, "admin")}`,
+    }),
   ]);
 }
 
@@ -254,10 +403,13 @@ const POPULATE = "userId hostId propertyId payment";
 const isManual = (booking) => !!(booking.propertyId && booking.propertyId.bookingType && booking.propertyId.bookingType.manual);
 
 async function deliverPaid(booking) {
+  // a booking closed meanwhile never gets its "booked" mails (nor the host's contact)
+  if (TERMINAL_STATUSES.includes(booking.status)) return { skipped: true };
   const payment = booking.payment || (await Payment.findOne({ bookingId: booking._id, status: { $in: ["paid", "refund initiated", "refunded"] } }));
   if (!payment) return { error: "PAYMENT_NOT_FOUND" };
-  const claimed = await Booking.findOneAndUpdate({ _id: booking._id, "notifications.paidAt": null }, { $set: { "notifications.paidAt": new Date() } });
-  if (!claimed) return { alreadyNotified: true };
+  // the claim also needs the booking still open: `booking` may have been read before a cancel landed
+  const claimed = await Booking.findOneAndUpdate({ _id: booking._id, "notifications.paidAt": null, status: { $nin: TERMINAL_STATUSES } }, { $set: { "notifications.paidAt": new Date() } });
+  if (!claimed) return (await Booking.exists({ _id: booking._id, status: { $in: TERMINAL_STATUSES } })) ? { skipped: true } : { alreadyNotified: true };
   try {
     await notifyPaid(booking, payment, { manual: isManual(booking) });
   } catch (err) {
@@ -298,7 +450,7 @@ async function deliverHostConfirmed(booking, payment) {
 // a mail step failed: run every outstanding step of the booking.
 async function deliverOutstanding(bookingId) {
   const booking = await Booking.findById(bookingId).populate(POPULATE);
-  if (!booking || booking.action !== "user" || booking.paymentStatus !== "paid" || booking.needsAttention) return { skipped: true };
+  if (!booking || booking.action !== "user" || booking.paymentStatus !== "paid" || booking.needsAttention || TERMINAL_STATUSES.includes(booking.status)) return { skipped: true };
   const out = {};
   if (!(booking.notifications && booking.notifications.paidAt)) out.paid = await deliverPaid(booking);
   if (booking.status === "confirmed" && !(booking.notifications && booking.notifications.confirmedAt)) {
@@ -364,4 +516,10 @@ module.exports = {
   notifyAdminCancelled,
   notifyHostTerminated,
   notifyUserTerminated,
+  notifyRequestExpired,
+  notifyRequestReminder,
+  notifyLateCapture,
+  notifyDatesChanged,
+  TEMPLATE_V2,
+  logicalTemplate,
 };

@@ -142,23 +142,36 @@ test("verification is idempotent: replay, concurrent replay, and callback+webhoo
   assert.equal(await Payment().countDocuments({ bookingId: booking._id }), 1);
   const b = await Booking().findById(booking._id);
   assert.equal(b.paymentStatus, "paid");
-  // a *different* payment for the same (already paid) order is refused
+  // a *different* payment for the same (already paid) order never touches the
+  // booking: it is recorded on its own row and given back in full, once
+  // (owner rule 2026-11-30; it used to be refused and the money left untracked)
   const p2 = fakePayment(order);
   const r = await verify(order, p2);
-  assert.equal(r.status, 409);
-  assert.equal(r.body.code, "PAYMENT_STATE");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.lateCapture, true);
+  assert.equal(r.body.lateCaptureKind, "extra");
+  assert.equal(r.body.refund.status, "processed");
+  assert.equal((await verify(order, p2)).status, 200, "replay");
+  assert.equal([...h.razorpay().__mock.refunds.values()].filter((x) => x.payment_id === p2.id).length, 1);
+  assert.equal((await Payment().findOne({ paymentId: p2.id })).status, "refunded");
+  const still = await Booking().findById(booking._id);
+  assert.equal(still.paymentStatus, "paid", "the booking stands on its first payment");
+  assert.equal(String(still.payment), String(pay._id));
   // The booking e-mails go out exactly once overall: the webhook starts them
   // (in the background) and the guest's legacy post-payment call finds them sent.
-  for (let i = 0; i < 30 && h.sentEmails().length < 4; i++) await h.sleep(100);
+  const templated = () => h.sentEmails().filter((e) => e.templateId);
+  for (let i = 0; i < 30 && templated().length < 4; i++) await h.sleep(100);
   const n1 = await h.api("POST", "/booking/updateStatus", { token: T, body: { bookingId: booking._id, userId: String(U._id), manual: false, payment: pay._id } });
   const n2 = await h.api("POST", "/booking/updateStatus", { token: T, body: { bookingId: booking._id, userId: String(U._id), manual: false, payment: pay._id } });
   assert.equal(n1.status, 200, JSON.stringify(n1.body));
   assert.equal(n2.status, 200);
   assert.equal(n2.body.alreadyNotified, true);
   await h.sleep(300);
-  const sent = h.sentEmails();
+  const sent = templated();
   assert.equal(sent.length, 4, JSON.stringify(sent)); // host 34, user 35, 2 admins 36
-  assert.deepEqual(sent.map((e) => e.templateId).sort(), [34, 35, 36, 36]);
+  assert.deepEqual(sent.map((e) => require("../../services/bookingNotifications").logicalTemplate(e.templateId)).sort(), [34, 35, 36, 36]);
+  // the extra payment: the guest and ops are told once, in plain mails
+  assert.equal(h.sentEmails().filter((e) => e.kind === "notification" && /extra payment/i.test(e.params.message)).length, 1 + require("../../services/attention").alertEmails().length);
   // forged webhook signature is rejected and changes nothing
   const forged = await fetch(`${base}/paymentforpayout/payout/update`, { method: "POST", headers: { "content-type": "application/json", "x-razorpay-signature": "bad" }, body: webhookBody });
   assert.equal(forged.status, 400);
@@ -274,48 +287,64 @@ test("refund: authorized, once, and never marked refunded when the gateway fails
   await verify(order, fakePayment(order));
   // guest of another booking / a stranger host / anonymous cannot refund
   const stranger = await h.makeUser({ role: "host" });
+  const refundCalls = h.razorpay().__mock.calls.paymentsRefund;
   for (const [tok, path] of [[h.userToken(stranger), "/booking/host/cancel"], [h.userToken(stranger), "/booking/host/terminate"], [h.userToken(await h.makeUser()), "/booking/user/terminate"], [T, "/booking/admin/cancel"], [HT, "/booking/admin/cancel"]]) {
     const r = await h.api("PATCH", path, { token: tok, body: { bookingId: booking._id, userEmail: "attacker@x", hostEmail: "attacker@x" } });
     assert.equal(r.status, 403, `${path} → ${r.status}`);
   }
-  assert.equal(h.razorpay().__mock.calls.paymentsRefund, 0);
-  // gateway failure: nothing refunded, payment stays paid, booking untouched
+  assert.equal(h.razorpay().__mock.calls.paymentsRefund, refundCalls, "no refund attempted for a refused caller");
+  // gateway failure (owner rule 2026-11-30): the cancellation still happens and
+  // the refund is recorded as owed, but nothing is marked refunded
   h.razorpay().__mock.fail.paymentsRefund = true;
   h.resetEmails();
-  let r = await h.api("PATCH", "/booking/host/terminate", { token: HT, body: { bookingId: booking._id } });
-  assert.equal(r.status, 502);
-  assert.equal(r.body.code, "REFUND_FAILED");
-  assert.equal((await Payment().findOne({ orderId: order.id })).status, "paid");
-  assert.equal((await Booking().findById(booking._id)).status, "confirmed");
+  let r;
+  try {
+    r = await h.api("PATCH", "/booking/host/terminate", { token: HT, body: { bookingId: booking._id } });
+  } finally {
+    h.razorpay().__mock.fail.paymentsRefund = false;
+  }
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.refunded, false);
+  assert.equal(r.body.refund.status, "owed");
+  let pay = await Payment().findOne({ orderId: order.id });
+  assert.equal(pay.status, "paid", "never marked refunded while the money is still with us");
+  assert.equal(pay.refundDue.status, "owed");
+  assert.equal((await Booking().findById(booking._id)).status, "cancelled");
+  assert.equal(await BookingNight().countDocuments({ bookingId: booking._id }), 0, "nights released");
   // …and it is never silent: every ops address is alerted about this booking
   const alerts = h.sentEmails().filter((e) => JSON.stringify(e).includes(`Refund failed for booking ${booking._id}`));
   assert.equal(alerts.length, require("../../services/attention").alertEmails().length, JSON.stringify(h.sentEmails()).slice(0, 400));
   assert.ok(alerts.length > 0, "at least one ops alert");
-  h.razorpay().__mock.fail.paymentsRefund = false;
   const refundsBefore = h.razorpay().__mock.calls.paymentsRefund; // (the failed call above counted)
-  // two concurrent refund attempts (host terminate + admin cancel) → one gateway refund
-  h.resetEmails();
-  const [a, b] = await Promise.all([
-    h.api("PATCH", "/booking/host/terminate", { token: HT, body: { bookingId: booking._id } }),
-    h.api("PATCH", "/booking/admin/cancel", { token: AT, body: { bookingId: booking._id } }),
+  // a replay of the cancellation is refused; the owed refund is completed by the retry, once
+  assert.equal((await h.api("PATCH", "/booking/host/terminate", { token: HT, body: { bookingId: booking._id } })).status, 409);
+  await Promise.all([
+    require("../../services/refunds").sweep({ now: new Date(Date.now() + 20 * 60_000) }),
+    require("../../services/refunds").sweep({ now: new Date(Date.now() + 20 * 60_000) }),
   ]);
-  const statuses = [a.status, b.status].sort();
-  assert.ok(statuses.includes(200), JSON.stringify([a.body, b.body]));
   assert.equal(h.razorpay().__mock.calls.paymentsRefund - refundsBefore, 1, "exactly one refund at the gateway");
-  const pay = await Payment().findOne({ orderId: order.id });
+  pay = await Payment().findOne({ orderId: order.id });
   assert.equal(pay.status, "refunded");
   assert.ok(pay.refundId);
   assert.equal(pay.refundAmount, 2340000);
   // guests get their money fast: the refund is requested at optimum (instant) speed
   assert.equal(h.razorpay().__mock.refunds.get(pay.refundId).speed_requested, "optimum");
-  const bk = await Booking().findById(booking._id);
+  assert.equal((await Booking().findById(booking._id)).paymentStatus, "refunded");
+  // two concurrent closers (host terminate + admin cancel) on another booking → one gateway refund
+  const { booking: b2 } = await freshBooking({ listingOverrides: { cancellationType: { flexible: true, moderate: false } } });
+  const o2 = (await createOrder(b2)).body.data;
+  await verify(o2, fakePayment(o2));
+  const before2 = h.razorpay().__mock.calls.paymentsRefund;
+  const [a, b] = await Promise.all([
+    h.api("PATCH", "/booking/host/terminate", { token: HT, body: { bookingId: b2._id } }),
+    h.api("PATCH", "/booking/admin/cancel", { token: AT, body: { bookingId: b2._id } }),
+  ]);
+  assert.deepEqual([a.status, b.status].sort(), [200, 409], JSON.stringify([a.body, b.body]));
+  assert.equal(h.razorpay().__mock.calls.paymentsRefund - before2, 1, "exactly one refund at the gateway");
+  const bk = await Booking().findById(b2._id);
   assert.equal(bk.paymentStatus, "refunded");
   assert.ok(["cancelled", "rejected"].includes(bk.status));
-  assert.equal(await BookingNight().countDocuments({ bookingId: booking._id }), 0, "nights released");
-  // replaying the refund is harmless
-  const again = await h.api("PATCH", "/booking/host/terminate", { token: HT, body: { bookingId: booking._id } });
-  assert.equal(again.status, 409);
-  assert.equal(h.razorpay().__mock.calls.paymentsRefund - refundsBefore, 1);
+  assert.equal(await BookingNight().countDocuments({ bookingId: b2._id }), 0, "nights released");
   // emails: recipients are the booking parties, not the attacker-supplied addresses
   assert.ok(h.sentEmails().every((e) => !e.recipientEmail.includes("attacker")));
 });

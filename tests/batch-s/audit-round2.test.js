@@ -210,6 +210,33 @@ test("'Refunded another way' marks the booking and payment refunded and is audit
   assert.equal(await AdminAuditLog.countDocuments({ action: "refund.settled_manually", targetId: row._id }), 1, "nothing audited for a no-op");
 });
 
+test("'Refunded another way' that lost a race (the refund went out meanwhile) is not audited as settled", async () => {
+  const AdminAuditLog = require("../../models/AdminAuditLog");
+  const { b, rp } = await paid();
+  rzp().fail.paymentsRefund = true;
+  try {
+    assert.equal((await h.api("PATCH", "/booking/admin/cancel", { token: AT, body: { bookingId: b._id } })).status, 200);
+  } finally {
+    rzp().fail.paymentsRefund = false;
+  }
+  const row = await Payment().findOne({ paymentId: rp.id }).lean();
+  // the sweep sends it at the very moment the admin presses the button
+  const original = refunds().dismiss;
+  refunds().dismiss = async (id, opts) => {
+    await refunds().settle(id);
+    return original(id, opts);
+  };
+  let r;
+  try {
+    r = await h.api("PATCH", "/booking/admin/attention/resolve", { token: AT, body: { bookingId: b._id, resolution: "refund_settled", note: "bank transfer" } });
+  } finally {
+    refunds().dismiss = original;
+  }
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.refunds[0].status, "processed", "it was refunded, not settled another way");
+  assert.equal(await AdminAuditLog.countDocuments({ action: "refund.settled_manually", targetId: row._id }), 0);
+});
+
 test("a refund already sent (bank still confirming) can't be retried or settled; the admin is told why", async () => {
   const { b, rp } = await paid();
   rzp().refundStatus = "pending";

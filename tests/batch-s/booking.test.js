@@ -196,13 +196,16 @@ test("host calendar block: only the listing host, stored like before, occupies n
   const cd = await h.api("GET", `/booking/check-dates/${L._id}`);
   assert.equal(cd.status, 200);
   assert.ok(cd.body.data.includes(h.day(90)) && cd.body.data.includes(h.day(91)));
-  // unblock: stranger 403, host ok, nights released
+  // unblock: stranger 403; the host opens exactly the night tapped (owner
+  // rule 2026-11-30: it used to release the whole block)
   const s = await h.api("POST", `/booking/unblock-dates/${L._id}`, { token: T, body: { selectedDate: h.day(90) } });
   assert.equal(s.status, 403);
   const u = await h.api("POST", `/booking/unblock-dates/${L._id}`, { token: HT, body: { selectedDate: h.day(90) } });
   assert.equal(u.status, 200, JSON.stringify(u.body));
-  assert.equal(await BookingNight().countDocuments({ bookingId: ok.body.data._id }), 0);
-  const g2 = await h.api("POST", "/booking/", { token: T, body: h.bookingBody(L, { checkIn: h.day(91), checkOut: h.day(93) }) });
+  assert.equal(await BookingNight().countDocuments({ propertyId: L._id, date: new Date(`${h.day(90)}T00:00:00.000Z`) }), 0, "night 90 is free");
+  assert.equal(await BookingNight().countDocuments({ propertyId: L._id, date: new Date(`${h.day(91)}T00:00:00.000Z`), kind: "block" }), 1, "night 91 stays blocked");
+  assert.equal((await h.api("POST", "/booking/", { token: T, body: h.bookingBody(L, { checkIn: h.day(91), checkOut: h.day(93) }) })).status, 409);
+  const g2 = await h.api("POST", "/booking/", { token: T, body: h.bookingBody(L, { checkIn: h.day(89), checkOut: h.day(91) }) });
   assert.equal(g2.status, 201);
   // anonymous unblock is refused
   const anon = await h.api("POST", `/booking/unblock-dates/${L._id}`, { body: { selectedDate: h.day(90) } });

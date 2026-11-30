@@ -236,22 +236,22 @@ test("exact street and coordinates: confirmed+paid guest yes; pending / cancelle
 
 test("voucher data in emails only for the confirmed lifecycle; counterpart first names", async () => {
   const sent = h.sentEmails();
-  const confirmedGuestMail = sent.find((e) => e.recipientEmail === G.email && e.templateId === 35);
+  const confirmedGuestMail = sent.find((e) => e.recipientEmail === G.email && require("../../services/bookingNotifications").logicalTemplate(e.templateId) === 35);
   assert.ok(confirmedGuestMail, "instant confirmation to the guest (35)");
   assert.equal(confirmedGuestMail.params.hostContact, CANARY.host.phoneNumber);
   assert.equal(confirmedGuestMail.params.street, STREET);
   assert.equal(confirmedGuestMail.params.hostName, "Rahul");
   assert.equal(confirmedGuestMail.params.userName, `Priya ${CANARY.guest.lastName}`);
-  const confirmedHostMail = sent.find((e) => e.recipientEmail === H.email && e.templateId === 34);
+  const confirmedHostMail = sent.find((e) => e.recipientEmail === H.email && require("../../services/bookingNotifications").logicalTemplate(e.templateId) === 34);
   assert.equal(confirmedHostMail.params.userName, "Priya");
   assert.equal(confirmedHostMail.params.guestContact, CANARY.guest.phoneNumber);
-  const pendingHostMail = sent.find((e) => e.recipientEmail === H.email && e.templateId === 8);
+  const pendingHostMail = sent.find((e) => e.recipientEmail === H.email && require("../../services/bookingNotifications").logicalTemplate(e.templateId) === 8);
   assert.ok(pendingHostMail, "pending notification to the host (8)");
   assert.equal(pendingHostMail.params.guestContact, undefined);
   assert.equal(pendingHostMail.params.guestEmail, undefined);
   assert.equal(pendingHostMail.params.street, undefined);
   assert.equal(pendingHostMail.params.userName, "Priya");
-  const rejectedGuestMail = sent.find((e) => e.recipientEmail === G.email && e.templateId === 11);
+  const rejectedGuestMail = sent.find((e) => e.recipientEmail === G.email && require("../../services/bookingNotifications").logicalTemplate(e.templateId) === 11);
   assert.ok(rejectedGuestMail);
   assert.equal(rejectedGuestMail.params.hostContact, undefined);
   assert.equal(rejectedGuestMail.params.street, undefined);
@@ -276,8 +276,8 @@ test("cancellation lifecycle: host-terminated, user-terminated and admin-cancell
     assert.equal(r.status, 200, `${label}: ${r.status} ${JSON.stringify(r.body).slice(0, 160)}`);
     for (const who of hidden) assert.deepEqual(leaks(r.body, who), [], `${label}: the response hides the ${who} from the acting counterpart`);
     const sent = h.sentEmails();
-    const toGuest = sent.find((e) => e.recipientEmail === G.email && e.templateId === guestTpl);
-    const toHost = sent.find((e) => e.recipientEmail === H.email && e.templateId === hostTpl);
+    const toGuest = sent.find((e) => e.recipientEmail === G.email && require("../../services/bookingNotifications").logicalTemplate(e.templateId) === guestTpl);
+    const toHost = sent.find((e) => e.recipientEmail === H.email && require("../../services/bookingNotifications").logicalTemplate(e.templateId) === hostTpl);
     assert.ok(toGuest, `${label}: guest e-mail ${guestTpl} sent (${sent.map((e) => e.templateId).join(",")})`);
     assert.ok(toHost, `${label}: host e-mail ${hostTpl} sent`);
     NO_CONTACT(toGuest); NO_CONTACT(toHost);

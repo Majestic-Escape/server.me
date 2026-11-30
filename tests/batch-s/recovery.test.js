@@ -199,12 +199,16 @@ test("admin modify: moving a paid booking onto taken nights is refused and keeps
   const after = await BookingNight().find({ bookingId: booking._id }).lean();
   assert.deepEqual(after.map((n) => +n.date).sort(), before.map((n) => +n.date).sort());
   assert.ok(after.every((n) => n.expiresAt === null));
-  // 2. move onto free nights → moved, old nights released
+  // 2. a longer stay would change the price: refused with the reason (owner rule 2026-11-30)
   r = await h.api("POST", `/booking/admin-modify?bookingId=${booking._id}&guest=2&adults=2&from=${mdy(dayBase + 30)}&to=${mdy(dayBase + 33)}&property=all`, { token: AT, body: {} });
+  assert.equal(r.status, 409, JSON.stringify(r.body));
+  assert.equal(r.body.code, "PRICE_WOULD_CHANGE");
+  // 3. the same two nights elsewhere → moved, old nights released
+  r = await h.api("POST", `/booking/admin-modify?bookingId=${booking._id}&guest=2&adults=2&from=${mdy(dayBase + 30)}&to=${mdy(dayBase + 32)}&property=all`, { token: AT, body: {} });
   assert.equal(r.status, 200, JSON.stringify(r.body));
   const moved = await BookingNight().find({ bookingId: booking._id }).lean();
-  assert.equal(moved.length, 3);
-  assert.equal((await Booking().findById(booking._id)).nights, 3);
+  assert.equal(moved.length, 2);
+  assert.equal((await Booking().findById(booking._id)).nights, 2);
   const free = await h.api("POST", "/booking/", { token: h.userToken(await h.makeUser()), body: h.bookingBody(listing, { checkIn: h.day(dayBase), checkOut: h.day(dayBase + 2) }) });
   assert.equal(free.status, 201, "the vacated nights are bookable again");
   // non-admins cannot modify

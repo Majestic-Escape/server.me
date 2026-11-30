@@ -135,7 +135,7 @@ test("resolution: keep is refused while the nights are taken, succeeds once they
   assert.equal(bk.paymentStatus, "paid");
   assert.equal(await BookingNight().countDocuments({ bookingId: b._id, expiresAt: null }), 2);
   assert.ok(/keep by/.test(bk.attentionResolution));
-  assert.deepEqual(h.sentEmails().map((e) => e.templateId).sort((x, y) => x - y), [34, 35, 36, 36], "the post-payment e-mails go out now, once");
+  assert.deepEqual(h.sentEmails().map((e) => require("../../services/bookingNotifications").logicalTemplate(e.templateId)).sort((x, y) => x - y), [34, 35, 36, 36], "the post-payment e-mails go out now, once");
   assert.equal((await h.api("POST", "/booking/updateStatus", { token: T, body: { bookingId: b._id } })).body.alreadyNotified, true);
   // a second resolve is a no-op
   r = await keep();

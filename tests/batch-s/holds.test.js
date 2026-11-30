@@ -43,7 +43,8 @@ async function payFor(b, token = T) {
 async function nightsOf(b) {
   return BookingNight().find({ bookingId: b._id }).lean();
 }
-const templates = () => h.sentEmails().map((e) => e.templateId);
+// the template each mail stands for (v2 ids map back to the original numbers)
+const templates = () => h.sentEmails().map((e) => require("../../services/bookingNotifications").logicalTemplate(e.templateId));
 
 test("instant booking: hold at create (30 min), permanent at payment, confirmed at payment; emails once; guest cancel releases", async () => {
   const L = await h.makeListing(HOST, { bookingType: { manual: false }, cancellationType: { flexible: true } });

@@ -98,18 +98,19 @@ async function reserveNights({ propertyId, nights, bookingId, kind = "booking", 
     if (kind === "booking") {
       const imported = await importedOverlap(pid, nights, bookingId);
       if (imported) {
-        await BookingNight.deleteMany({ bookingId });
+        await BookingNight.deleteMany({ bookingId, date: { $in: nights } });
         return { ok: false, conflicts: [{ bookingId: imported._id, propertyId: pid, kind: "ical", date: null }] };
       }
     }
     return { ok: true };
   } catch (err) {
     if (!isDuplicateKeyError(err)) {
-      await BookingNight.deleteMany({ bookingId });
+      await BookingNight.deleteMany({ bookingId, date: { $in: nights } });
       throw err;
     }
-    // 3. Compensate: give back whatever we did manage to insert.
-    await BookingNight.deleteMany({ bookingId });
+    // 3. Compensate: give back whatever we did manage to insert (only the
+    //    nights asked for: callers pass nights the booking does not hold yet).
+    await BookingNight.deleteMany({ bookingId, date: { $in: nights } });
     const conflicts = await BookingNight.find({
       propertyId: pid,
       date: { $in: nights },
@@ -195,7 +196,9 @@ async function extendHold({ bookingId, nights, now = new Date() }) {
     { bookingId, expiresAt: { $ne: null } },
     { $set: { expiresAt: holdExpiry(now) } },
   );
-  return true;
+  // a lapsed night another checkout reclaimed between the count and the
+  // extension is gone: count again now that what is left can't be reclaimed
+  return (await BookingNight.countDocuments({ bookingId, date: { $in: nights } })) === nights.length;
 }
 
 // Makes the nights permanent after payment. Returns the number of nights
@@ -257,8 +260,9 @@ async function settleHeir(heirId, t) {
 }
 
 // Returns the rows handed to imports ({ rowId, to }): a move that then fails takes them back (takeBack).
-async function releaseNights(bookingId, { keep } = {}) {
-  const filter = keep ? { bookingId, date: { $nin: keep } } : { bookingId };
+// propertyId: only that listing's nights (a booking moved to another listing on the same dates).
+async function releaseNights(bookingId, { keep, propertyId } = {}) {
+  const filter = { bookingId, ...(keep ? { date: { $nin: keep } } : {}), ...(propertyId ? { propertyId: new mongoose.Types.ObjectId(String(propertyId)) } : {}) };
   const rows = await BookingNight.find(filter).select("_id propertyId date").lean();
   const handed = [];
   if (!rows.length) return handed;
@@ -326,8 +330,20 @@ async function secureHold({ propertyId, bookingId, nights, now = new Date() }) {
     }
     return { ok: true, extended: true };
   }
-  const reserved = await reserveNights({ propertyId, nights, bookingId, kind: "booking", now });
-  return reserved.ok ? { ok: true, extended: false } : reserved;
+  // Take back only the nights it lost; the ones it still holds are extended.
+  const mine = new Set((await BookingNight.find({ bookingId, date: { $in: nights } }).select("date").lean()).map((r) => r.date.getTime()));
+  const missing = nights.filter((n) => !mine.has(n.getTime()));
+  const reserved = await reserveNights({ propertyId, nights: missing, bookingId, kind: "booking", now });
+  if (!reserved.ok) return reserved;
+  // the nights it kept are checked against OTA bookings too (as when it held them all)
+  const pid = new mongoose.Types.ObjectId(String(propertyId));
+  const imported = await importedOverlap(pid, nights, bookingId);
+  if (imported) {
+    await releaseNights(bookingId);
+    return { ok: false, conflicts: [{ bookingId: imported._id, propertyId: pid, kind: "ical", date: null }] };
+  }
+  await BookingNight.updateMany({ bookingId, date: { $in: nights }, expiresAt: { $ne: null } }, { $set: { expiresAt: holdExpiry(now) } });
+  return { ok: true, extended: false };
 }
 
 // After a payment is confirmed: make our nights permanent, taking any we
@@ -343,7 +359,11 @@ async function securePermanent({ propertyId, bookingId, nights, now = new Date()
     if (imported) return { ok: false, conflicts: [{ bookingId: imported._id, propertyId: pid, kind: "ical", date: null }] };
     return { ok: true };
   }
-  const reserved = await reserveNights({ propertyId, nights, bookingId, kind: "booking", now });
+  // Take only the nights it lost; the ones it still holds stay its own (a
+  // paid booking queued for review must not give them up).
+  const mine = new Set((await BookingNight.find({ bookingId, date: { $in: nights } }).select("date").lean()).map((r) => r.date.getTime()));
+  const missing = nights.filter((n) => !mine.has(n.getTime()));
+  const reserved = await reserveNights({ propertyId, nights: missing, bookingId, kind: "booking", now });
   if (!reserved.ok) return reserved;
   await finalizeNights({ bookingId, nights });
   return { ok: true, reclaimed: true };

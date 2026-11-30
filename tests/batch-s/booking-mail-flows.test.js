@@ -35,7 +35,9 @@ function installBrevo() {
     return { data: { messageId: `<m${wire.length}@brevo>` } };
   };
 }
-const mails = () => wire.filter((w) => !w.failed).map((w) => ({ to: w.payload.to[0].email, tpl: w.payload.templateId, params: w.payload.params, att: (w.payload.attachment || []).length }));
+// tpl: the template a mail stands for (v2 ids map back to the original numbers; a dedicated test pins the v2 ids)
+const logical = (id) => (id ? require("../../services/bookingNotifications").logicalTemplate(id) : id);
+const mails = () => wire.filter((w) => !w.failed).map((w) => ({ to: w.payload.to[0].email, tpl: logical(w.payload.templateId), params: w.payload.params, att: (w.payload.attachment || []).length }));
 const reset = () => {
   wire.length = 0;
   failWhen = null;
@@ -185,11 +187,12 @@ const CASES = [
   { label: "host terminates", path: "/booking/host/terminate", who: () => HT, tpls: [13, 14, 15], refund: true },
   { label: "admin cancels", path: "/booking/admin/cancel", who: () => AT, tpls: [32, 33, 31], refund: true },
   { label: "guest cancels inside the flexible window", path: "/booking/user/terminate", who: () => GT, tpls: [22, 20, 21], refund: true, startsIn: 20 },
-  { label: "guest cancels too late (no refund)", path: "/booking/user/terminate", who: () => GT, tpls: [22, 20, 21], refund: false, startsIn: 0 },
+  // inside the moderate 7-day window, before the check-in day (from then on only an admin can cancel)
+  { label: "guest cancels too late (no refund)", path: "/booking/user/terminate", who: () => GT, tpls: [22, 20, 21], refund: false, startsIn: 3, policy: { moderate: true } },
 ];
 for (const c of CASES) {
   test(`cancel — ${c.label}: status, refund, nights, recipients, no contact data`, async () => {
-    const L = await listing({ bookingType: { manual: false }, cancellationType: { flexible: true } });
+    const L = await listing({ bookingType: { manual: false }, cancellationType: c.policy || { flexible: true } });
     const b = await paidInstant(L, { startsIn: c.startsIn });
     reset();
     const r = await h.api("PATCH", c.path, { token: c.who(), body: { bookingId: b._id, reason: "test" } });
@@ -464,13 +467,14 @@ test("a failed refund reaches ops as a readable alert (own subject + text), neve
   reset();
   h.razorpay().__mock.fail.paymentsRefund = true;
   try {
+    // owner rule 2026-11-30: the cancellation goes through, the refund stays owed
     const r = await h.api("PATCH", "/booking/user/terminate", { token: GT, body: { bookingId: b._id } });
-    assert.equal(r.status, 502);
-    assert.equal(r.body.code, "REFUND_FAILED");
+    assert.equal(r.status, 200, JSON.stringify(r.body));
+    assert.equal(r.body.refund.status, "owed");
   } finally {
     h.razorpay().__mock.fail.paymentsRefund = false;
   }
-  const alerts = wire.filter((w) => !w.failed && ADMINS.includes(w.payload.to[0].email));
+  const alerts = wire.filter((w) => !w.failed && ADMINS.includes(w.payload.to[0].email) && !w.payload.templateId);
   assert.equal(alerts.length, ADMINS.length, "one alert per ops address");
   for (const { payload } of alerts) {
     assert.equal(payload.templateId, undefined, "no Brevo template (template 2 is the welcome mail)");
@@ -481,9 +485,12 @@ test("a failed refund reaches ops as a readable alert (own subject + text), neve
     assert.doesNotMatch(payload.htmlContent, /Welcome to Majestic Escape/);
     assert.equal(payload.sender.email, "notify@majesticescape.in");
   }
-  // nothing else was mailed: the booking is unchanged, the guest just saw the error
-  assert.equal(wire.filter((w) => !w.failed).length, ADMINS.length);
-  assert.equal((await get(b._id)).status, "confirmed");
+  // the booking is cancelled, and the parties get the usual cancellation mails,
+  // the guest's saying the refund is owed and being retried
+  assert.equal((await get(b._id)).status, "cancelled");
+  assert.deepEqual(tplTo(G.email), [22]);
+  assert.match(mails().find((m) => m.to === G.email).params.refundText, /owed a full refund/);
+  assert.deepEqual(tplTo(HOST.email), [20]);
 });
 
 test("notification text is HTML-escaped and the subject is one header line", async () => {

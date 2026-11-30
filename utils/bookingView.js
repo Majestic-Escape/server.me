@@ -14,6 +14,9 @@ const authz = require("../middleware/authz");
 const { toPublicUser, toSelfUser, sanitizeProperty, sanitizePropertyForBookedGuest, bookedGuestListingView, listingStubView, SENSITIVE_PROPERTY_FIELDS } = require("./sanitizeResponse");
 const { isPublicListing } = require("./listingProjection");
 const { isPaidGuestBooking } = require("./bookingEntitlement");
+const refunds = require("../services/refunds");
+const cancellationPolicy = require("../services/cancellationPolicy");
+const { publicRefund } = require("../services/bookingClosure");
 
 function plain(v) {
   if (!v) return v;
@@ -84,6 +87,16 @@ function bookingForActor(booking, actor) {
     const p = plain(b.payment);
     out.payment = { ...p };
     delete out.payment.customerDetails;
+    // retry bookkeeping (attempts, gateway errors) is for the admins
+    if (out.payment.refundDue) out.payment.refundDue = { status: out.payment.refundDue.status };
+    // what happened to the money, in one shape (services/refunds.js)
+    if (isGuest) out.refund = publicRefund(refunds.view(p));
+  }
+  // The last moment cancelling is refunded in full (the published policy,
+  // services/cancellationPolicy.js), so a screen never has to guess it.
+  if (isGuest && b.status === "confirmed" && b.paymentStatus === "paid" && isPopulated(b.propertyId)) {
+    const deadline = cancellationPolicy.refundDeadline(b, plain(b.propertyId));
+    out.refundableUntil = deadline ? deadline.toISOString() : null;
   }
   return out;
 }

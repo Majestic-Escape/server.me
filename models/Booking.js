@@ -133,6 +133,10 @@ const bookingSchema = new mongoose.Schema({
     requestReminderAt: { type: Date, default: null },
     // the closing mails (cancelled, declined, expired...) all went out, or none were due
     closedAt: { type: Date, default: null },
+    // ops were told this stay is above the online payment limit (services/attention.js#overPaymentLimit)
+    overLimitAlertAt: { type: Date, default: null },
+    // ops were told Razorpay refused this booking's order (services/attention.js#orderFailed)
+    orderFailedAlertAt: { type: Date, default: null },
     // "<flow>:<recipient>" of every e-mail already delivered, so a retried
     // step never mails the same person twice (services/bookingNotifications.js).
     sent: { type: [String], default: [] },

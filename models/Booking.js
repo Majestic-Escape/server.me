@@ -128,6 +128,12 @@ const bookingSchema = new mongoose.Schema({
   notifications: {
     paidAt: { type: Date, default: null },
     confirmedAt: { type: Date, default: null },
+    // Lease of the paid / confirmed claim (services/bookingNotifications.js#claimStep):
+    // set while its mails go out, cleared when they are done. A lease that ran out
+    // means the delivery was cut off part-way, so it is taken over. Absent on
+    // claims made before leases existed, which are never taken over.
+    paidLeaseUntil: { type: Date },
+    confirmedLeaseUntil: { type: Date },
     attentionAt: { type: Date, default: null },
     // a request's "please answer" reminder to the host went out
     requestReminderAt: { type: Date, default: null },

@@ -157,6 +157,8 @@ The only intentional extra network call is the pre-payment re-quote inside
 
 ## 7. Rollout (production) — Batch S.1 cutover, no backfill race
 
+> **Historical.** This cutover ran once, when the API was on Vercel. Since 2026-12-05 the API runs on our Oracle servers (see the private ops repo, [majestic-escape-ops `oracle/`](https://github.com/Majestic-Escape/majestic-escape-ops/tree/main/oracle)) and its settings live in `/etc/majestic/api.env`, so the Vercel steps below do not apply to new work.
+
 **This section is the single canonical order for pushing, deploying and
 cutting over.** Pushes mirror deploys: (1) user.website `compat/listing-auth`,
 (2) server.me `batch-s`, (3) user.website `shriraj-dev` and admin.site
@@ -329,8 +331,8 @@ What changed after the audit:
   failure mailed the host twice.
 * **Payment captured, browser never came back** (tab closed, UPI app switch):
   the Razorpay webhook now starts the same exactly-once notifications (after
-  the response, via `waitUntil`), and `GET /booking/cron/notify-sweep` (Vercel
-  cron daily; `CRON_SECRET` or the scoped `CALENDAR_SYNC_CRON_SECRET`) sends
+  the response, via `waitUntil`), and `GET /booking/cron/notify-sweep` (a
+  daily timer on the servers; `CRON_SECRET` or the scoped `CALENDAR_SYNC_CRON_SECRET`) sends
   anything still outstanding for paid, live bookings of the last 3 days
   (10-minute grace, 25 per run, 45 s budget). Mobile instant bookings never
   called `instant/confirm`, so their post-stay review reminder was never

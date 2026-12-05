@@ -82,7 +82,7 @@ Body policy for a host (`HOST_IMMUTABLE_LISTING_FIELDS`, both routes): `_id`, `h
 
 Every row below is exercised by `tests/batch-s/trust-boundary.test.js`,
 `tests/batch-s/admin-tools.test.js` and `tests/batch-s/admin-tools-cost.test.js`
-(24 cases on the replica-set harness with the Spaces and KYC-provider fakes;
+(24 cases on the replica-set harness with the storage (`SPACES_MOCK`) and KYC-provider fakes;
 the cost suite asserts operation-count ceilings per action). Same legend as above; **self** = the user
 the request is about (query email / body userId / form owner).
 
@@ -144,7 +144,7 @@ Verdict table (`services/kycVerdict.js`): `http_response_code === 200` and `resu
 
 | Action | anon | other user | listing host | admin | Notes |
 |---|---|---|---|---|---|
-| `DELETE /properties/admin/:id` | 401 | 403 | 403 | 200 | only `status:"processing"` or `"incomplete"` (drafts); `Booking`/`BookingNight`/`Payment`/`HostPayout`/`Review`/`HostReview` rows block (409 `LISTING_HAS_DEPENDENTS`); `ExternalCalendar`/`BookingInterest` rows are cleanup; one transaction with the audit row; after commit: dependent sweep + Spaces photo removal (objects still referenced anywhere are kept), outcomes on the audit row, `scripts/repair-deleted-listings.js` finishes interrupted work |
+| `DELETE /properties/admin/:id` | 401 | 403 | 403 | 200 | only `status:"processing"` or `"incomplete"` (drafts); `Booking`/`BookingNight`/`Payment`/`HostPayout`/`Review`/`HostReview` rows block (409 `LISTING_HAS_DEPENDENTS`); `ExternalCalendar`/`BookingInterest` rows are cleanup; one transaction with the audit row; after commit: dependent sweep + photo removal from the bucket (objects still referenced anywhere are kept), outcomes on the audit row, `scripts/repair-deleted-listings.js` finishes interrupted work |
 | `DELETE /properties/host/:id` | 401 | 404 | 200 / 404 | 200 | the host's own `incomplete` draft or `processing` submission only (a foreign or unknown id → 404, no oracle); same blockers and cleanup as the admin route; audit row `actorKind:"host"`
 | `POST /prop-listing/` | 401 | 403 | 403 | 200 | |
 | `PUT /prop-listing/:id` | 401 | 403 | 403 | 200 | |
@@ -315,7 +315,7 @@ chat: 0 stored last names, 13 legacy messages, none contact-bearing. Images:
 | `GET /admin/hero`, `GET /admin/hero/ops/:opId` | 401 | 403 | 403 | 403 | 200 | no-store; ops: own operations only |
 | `POST /admin/hero/:slot/draft` | 401 | 403 | 403 | 403 | 201 | auth before any multipart parsing; ≤ 4 MB |
 | `DELETE /admin/hero/:slot/draft`, `POST /admin/hero/publish`, `PATCH /admin/hero/alt`, `POST /admin/hero/restore-default` | 401 | 403 | 403 | 403 | 200 | op token + compare-and-set; audited |
-| `GET /cron/hero-sweep` | 401 | 401 | 401 | 401 | 401 | Vercel Cron only (`Bearer CRON_SECRET`) |
+| `GET /cron/hero-sweep` | 401 | 401 | 401 | 401 | 401 | daily server timer only (`Bearer CRON_SECRET`) |
 
 ## Admin accounts (`/api/v1/admin`)
 

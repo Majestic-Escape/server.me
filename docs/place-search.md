@@ -19,7 +19,7 @@ in the host wizard and were present on every active listing.
    (see `data/places/README.md`): 36 states/UTs, 763 districts, the 12 Goa
    talukas, every Goa settlement/beach/island, Indian towns of 5k+, curated
    popular destinations. Stable ids: `st:<slug>` (states), `gn:<geonameid>`.
-   Loaded with a static `require` (bundled by Vercel), indexed lazily
+   Loaded with a static `require`, indexed lazily
    (~30 ms once per instance), never touches the database.
 2. **Listing classification** (`services/placeSearch.classify`) — every active
    listing gets `{ state, district, taluka, localities }`:

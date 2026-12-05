@@ -1,5 +1,7 @@
 # SyncGuard — Majestic Escape's own calendar-sync hub
 
+> **Hosting note (2026-12-05).** This was written when the API ran on Vercel. It now runs on our two Oracle servers (see the private ops repo, [majestic-escape-ops `oracle/`](https://github.com/Majestic-Escape/majestic-escape-ops/tree/main/oracle)), and its settings live in `/etc/majestic/api.env`. The Vercel crons became timers on the servers at the same times (`oracle/cron/` in the ops repo), plus a calendar sweep every 10 minutes. So the Vercel Hobby limits quoted below (daily cron, active CPU, 300 s functions, non-commercial terms, one-hour logs) no longer apply. Vercel facts below are kept as history.
+
 Status: built on branch `feat/syncguard` (worktree `server.me-syncguard`, cut
 from `origin/dev` @ `1e8448f`, content-identical to production
 `cdrx/server/phase-1`), with companion branches `feat/syncguard` in
@@ -232,16 +234,17 @@ by the host's explicit release under Calendar sync.
   100 due among 10 000), bounded concurrency, deadline-aware, leftovers stay
   due; every processed connection moves ~15 min (±20 %) ahead → no starvation;
   failures back off.
-* Triggers: Vercel cron daily full pass (`/api/v1/calendarSync/cron/sweep?mode=full`,
-  `CRON_SECRET`); external clocks, all calling the same sweep endpoint with
-  the same scoped `CALENDAR_SYNC_CRON_SECRET` (it cannot trigger payouts) —
-  the GitHub schedule (`.github/workflows/calendar-sync-clock.yml`, every
+* Triggers: timers on our servers, a daily full pass (`/api/v1/calendarSync/cron/sweep?mode=full`)
+  and a sweep every 10 minutes, both with the scoped
+  `CALENDAR_SYNC_CRON_SECRET` (it cannot trigger payouts); optional external
+  clocks calling the same sweep endpoint with the same secret: the GitHub
+  schedule (`.github/workflows/calendar-sync-clock.yml`, every
   10 min, best effort: GitHub starts new schedules late and drops runs under
   load) and a free cron-job.org job (every 15 min, GET, 30 s timeout, no
   stored responses; see "External clocks" below); stay calendar views
   (background, connections older than 5 min); host actions; commitment checks;
   feed requests (background nudge only); `SYNC_INPROCESS_INTERVAL_MS` ticker
-  on long-running hosts (never on Vercel).
+  on long-running hosts.
 * **External clocks (operations).** Any number of clocks may run at once:
   leases make duplicate sweeps harmless, and a connection is only worked on
   when it is due (~15 min). The sweep is deadline-aware (50 s budget) and
@@ -707,10 +710,12 @@ no calendar request after leaving the page. Admin page: 6.5 kB route.
 * "Cancel" on an imported stay answers `EXTERNAL_BOOKING` — by design: cancel
   it on the OTA (released automatically) or release the dates in Calendar
   sync (host, or admin acting on the listing's connection).
-* Scheduler STALE — check the clocks: the GitHub workflow runs, the
-  cron-job.org job (enabled? 25-failure auto-disable? history shows the HTTP
-  status), the Vercel cron, and that the three copies of the secret match
-  (§5); bookings stay safe (commitment verification), propagation slows.
+* Scheduler STALE: check the clocks. First the timers on the servers
+  (`systemctl list-timers 'me-cron-*'`, ops repo `oracle/cron/`), then the
+  GitHub workflow runs and the cron-job.org job (enabled? 25-failure
+  auto-disable? history shows the HTTP status), and that every copy of the
+  secret matches (§5). Bookings stay safe (commitment verification);
+  propagation slows.
 * Pause everything — `node scripts/syncguard-flags.js --pause`.
 
 ## 19. Metrics (per connection `stats.*`, totals in the admin overview)

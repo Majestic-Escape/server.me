@@ -75,10 +75,18 @@ async function invalidateCdn(tags, deadline) {
   return { done, status: "ok" };
 }
 
+// SITE_REVALIDATE_URL may list several comma-separated URLs: one per running
+// copy of the site, since each server keeps its own page cache. Every copy is
+// told; the first one that fails is what the summary reports.
 async function notifySite(tags, deadline) {
-  const url = process.env.SITE_REVALIDATE_URL;
+  const urls = String(process.env.SITE_REVALIDATE_URL || "").split(",").map((u) => u.trim()).filter(Boolean);
   const secret = process.env.REVALIDATE_SECRET;
-  if (!url || !secret) return { skipped: "unconfigured", status: "skipped" };
+  if (!urls.length || !secret) return { skipped: "unconfigured", status: "skipped" };
+  const results = await Promise.all(urls.map((url) => notifySiteCopy(url, secret, tags, deadline)));
+  return results.find((r) => r.status !== "ok") || results[0];
+}
+
+async function notifySiteCopy(url, secret, tags, deadline) {
   let done = 0;
   for (const batch of chunk(tags, SITE_BATCH)) {
     const remaining = deadline - Date.now();

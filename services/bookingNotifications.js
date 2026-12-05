@@ -418,59 +418,68 @@ async function notifyLateCapture(booking, ctx) {
 // sweep. The claim (notifications.paidAt / confirmedAt) is taken first and
 // given back if a mail could not be delivered, so the next trigger resumes —
 // notifications.sent keeps it from repeating the mails that did go out.
+// A claim is also a lease: a delivery cut off part-way (function killed,
+// redeploy, crash) never gives its claim back, so once the lease runs out the
+// next trigger takes it over. Known limit, accepted: a mail Brevo accepted
+// just before the cut-off but not yet recorded (or a review reminder scheduled
+// just before it) goes out once more; one duplicate beats a lost confirmation.
 // ---------------------------------------------------------------------------
 const POPULATE = "userId hostId propertyId payment";
 const isManual = (booking) => !!(booking.propertyId && booking.propertyId.bookingType && booking.propertyId.bookingType.manual);
+// Longer than any run can last (Vercel 300 s, Lambda at most 900 s), so a live delivery is never taken over.
+const CLAIM_LEASE_MS = 20 * 60 * 1000;
+
+// step: "paid" | "confirmed". A fresh claim, or one whose lease ran out; a
+// taken-over claim keeps its first time (the calendar echo check reads paidAt).
+// The claim also needs the booking still open: `booking` may have been read before a cancel landed.
+async function claimStep(booking, step) {
+  const at = `notifications.${step}At`;
+  const lease = `notifications.${step}LeaseUntil`;
+  const now = new Date();
+  const until = new Date(now.getTime() + CLAIM_LEASE_MS);
+  const open = { _id: booking._id, status: { $nin: TERMINAL_STATUSES } };
+  const claimed =
+    (await Booking.findOneAndUpdate({ ...open, [at]: null }, { $set: { [at]: now, [lease]: until } })) ||
+    (await Booking.findOneAndUpdate({ ...open, [lease]: { $lt: now } }, { $set: { [lease]: until } }));
+  if (claimed) return null;
+  return (await Booking.exists({ _id: booking._id, status: { $in: TERMINAL_STATUSES } })) ? { skipped: true } : { alreadyNotified: true };
+}
+const finishStep = (booking, step) => Booking.updateOne({ _id: booking._id }, { $unset: { [`notifications.${step}LeaseUntil`]: 1 } });
+const releaseStep = (booking, step) => Booking.updateOne({ _id: booking._id }, { $set: { [`notifications.${step}At`]: null }, $unset: { [`notifications.${step}LeaseUntil`]: 1 } });
+// still to do: never claimed, or claimed by a delivery that was cut off
+const stepDue = (booking, step) => {
+  const n = booking.notifications || {};
+  return !n[`${step}At`] || (!!n[`${step}LeaseUntil`] && new Date(n[`${step}LeaseUntil`]) < new Date());
+};
+
+async function runStep(booking, step, send, what) {
+  const refused = await claimStep(booking, step);
+  if (refused) return refused;
+  try {
+    await send();
+  } catch (err) {
+    console.error(`${what} failed`, err.message);
+    await releaseStep(booking, step);
+    return { error: "NOTIFY_FAILED" };
+  }
+  await finishStep(booking, step);
+  return { sent: true };
+}
 
 async function deliverPaid(booking) {
   // a booking closed meanwhile never gets its "booked" mails (nor the host's contact)
   if (TERMINAL_STATUSES.includes(booking.status)) return { skipped: true };
   const payment = booking.payment || (await Payment.findOne({ bookingId: booking._id, status: { $in: ["paid", "refund initiated", "refunded"] } }));
   if (!payment) return { error: "PAYMENT_NOT_FOUND" };
-  // the claim also needs the booking still open: `booking` may have been read before a cancel landed
-  const claimed = await Booking.findOneAndUpdate({ _id: booking._id, "notifications.paidAt": null, status: { $nin: TERMINAL_STATUSES } }, { $set: { "notifications.paidAt": new Date() } });
-  if (!claimed) return (await Booking.exists({ _id: booking._id, status: { $in: TERMINAL_STATUSES } })) ? { skipped: true } : { alreadyNotified: true };
-  try {
-    await notifyPaid(booking, payment, { manual: isManual(booking) });
-  } catch (err) {
-    console.error("notifyPaid failed", err.message);
-    await Booking.updateOne({ _id: booking._id }, { $set: { "notifications.paidAt": null } });
-    return { error: "NOTIFY_FAILED" };
-  }
-  return { sent: true };
-}
-
-// The claim also needs the booking still open: `booking` may have been read before a cancel landed.
-async function claimConfirmed(booking) {
-  const claimed = await Booking.findOneAndUpdate({ _id: booking._id, "notifications.confirmedAt": null, status: { $nin: TERMINAL_STATUSES } }, { $set: { "notifications.confirmedAt": new Date() } });
-  if (claimed) return null;
-  return (await Booking.exists({ _id: booking._id, status: { $in: TERMINAL_STATUSES } })) ? { skipped: true } : { alreadyNotified: true };
+  return runStep(booking, "paid", () => notifyPaid(booking, payment, { manual: isManual(booking) }), "notifyPaid");
 }
 
 async function deliverInstantConfirmed(booking) {
-  const refused = await claimConfirmed(booking);
-  if (refused) return refused;
-  try {
-    await notifyInstantConfirmed(booking);
-  } catch (err) {
-    console.error("notifyInstantConfirmed failed", err.message);
-    await Booking.updateOne({ _id: booking._id }, { $set: { "notifications.confirmedAt": null } });
-    return { error: "NOTIFY_FAILED" };
-  }
-  return { sent: true };
+  return runStep(booking, "confirmed", () => notifyInstantConfirmed(booking), "notifyInstantConfirmed");
 }
 
 async function deliverHostConfirmed(booking, payment) {
-  const refused = await claimConfirmed(booking);
-  if (refused) return refused;
-  try {
-    await notifyHostConfirmed(booking, payment);
-  } catch (err) {
-    console.error("notifyHostConfirmed failed", err.message);
-    await Booking.updateOne({ _id: booking._id }, { $set: { "notifications.confirmedAt": null } });
-    return { error: "NOTIFY_FAILED" };
-  }
-  return { sent: true };
+  return runStep(booking, "confirmed", () => notifyHostConfirmed(booking, payment), "notifyHostConfirmed");
 }
 
 // A payment landed without the guest's browser reporting back (webhook) or
@@ -479,8 +488,8 @@ async function deliverOutstanding(bookingId) {
   const booking = await Booking.findById(bookingId).populate(POPULATE);
   if (!booking || booking.action !== "user" || booking.paymentStatus !== "paid" || booking.needsAttention || TERMINAL_STATUSES.includes(booking.status)) return { skipped: true };
   const out = {};
-  if (!(booking.notifications && booking.notifications.paidAt)) out.paid = await deliverPaid(booking);
-  if (booking.status === "confirmed" && !(booking.notifications && booking.notifications.confirmedAt)) {
+  if (stepDue(booking, "paid")) out.paid = await deliverPaid(booking);
+  if (booking.status === "confirmed" && stepDue(booking, "confirmed")) {
     if (isManual(booking)) {
       const payment = booking.payment || (await Payment.findOne({ bookingId: booking._id, status: { $in: ["paid", "refund initiated", "refunded"] } }));
       if (payment) out.confirmed = await deliverHostConfirmed(booking, payment);
@@ -505,7 +514,12 @@ async function sweepUnsent({ limit = 25, budgetMs = 45_000, graceMs = Number(pro
     status: { $in: ["pending", "confirmed"] },
     checkOut: { $gt: now },
     updatedAt: { $gte: new Date(now.getTime() - SWEEP_WINDOW_MS), $lte: new Date(now.getTime() - graceMs) },
-    $or: [{ "notifications.paidAt": null }, { status: "confirmed", "notifications.confirmedAt": null }],
+    $or: [
+      { "notifications.paidAt": null },
+      { "notifications.paidLeaseUntil": { $lt: now } },
+      { status: "confirmed", "notifications.confirmedAt": null },
+      { status: "confirmed", "notifications.confirmedLeaseUntil": { $lt: now } },
+    ],
   })
     .sort({ updatedAt: 1 })
     .limit(limit)

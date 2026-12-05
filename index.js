@@ -6,6 +6,10 @@ const mongoose = require("mongoose");
 
 require("dotenv").config();
 const app = express();
+// Caddy on each server replaces X-Forwarded-For with the real client address
+// and reaches the API over loopback (or the other server's Caddy over the
+// private network): trusting exactly those hops makes req.ip the client.
+app.set("trust proxy", process.env.TRUST_PROXY || "loopback, uniquelocal");
 
 // Middleware
 // app.use(cors());

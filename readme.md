@@ -1594,3 +1594,9 @@ module.exports = Chat;
 ---
 
 `<pre class="!overflow-visible"><div class="contain-inline-size rounded-md border-[0.5px] border-token-border-medium relative bg-token-sidebar-surface-primary dark:bg-gray-950">``</div></pre>`
+
+---
+
+## Deploy
+
+Production runs on the Oracle servers (see `majestic-escape-ops`, `oracle/README.md`). Every commit on `cdrx/server/phase-1` is deployed automatically within a few minutes by `me-autodeploy` (`oracle/deploy/autodeploy.sh`): me-b first, then me-a, each with a health check and automatic rollback, and an email to the owner per deploy.

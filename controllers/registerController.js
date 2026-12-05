@@ -2,6 +2,7 @@ require("dotenv").config();
 const User = require("../models/User");
 const { nameProblem, CONTACT_INFO_NOT_ALLOWED } = require("../utils/publicTextPolicy");
 const { generateOTP, sendOTP } = require("../utils/otpUtils");
+const { testLoginCodeFor } = require("../utils/testLoginCode");
 const { sendWelcomeMail } = require("../utils/sendWelcomeMail");
 const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
 const jwt = require("jsonwebtoken");
@@ -52,7 +53,7 @@ const requestOTP = async (req, res) => {
         if (limited) return refuse(res, limited, { requestType: "REGISTRATION_OTP_REQUEST" });
 
         // Generate a new OTP and set expiry time
-        const otp = generateOTP();
+        const otp = testLoginCodeFor(email) ?? generateOTP();
         const otpExpiry = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes expiry
 
         // Update existing user with the new OTP and expiry
@@ -89,7 +90,7 @@ const requestOTP = async (req, res) => {
       }
     } else {
       // User doesn't exist, create a new user (this part already exists in your code)
-      const otp = generateOTP();
+      const otp = testLoginCodeFor(email) ?? generateOTP();
       const otpExpiry = new Date(Date.now() + 15 * 60 * 1000);
 
       const offer = process.env.HOST_COMMISSION_OFFER.trim() === "true";

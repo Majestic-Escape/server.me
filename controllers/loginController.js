@@ -1,6 +1,7 @@
 // controllers/authController.js
 const User = require("../models/User");
 const { generateOTP, sendOTP } = require("../utils/loginOtpUtils");
+const { testLoginCodeFor } = require("../utils/testLoginCode");
 const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
 
 const jwt = require("jsonwebtoken");
@@ -74,7 +75,7 @@ const requestOTP = async (req, res) => {
     if (limited) return refuse(res, limited, { requestType: "LOGIN_OTP_REQUEST" });
 
     // Generate a new OTP and set expiry time
-    const otp = generateOTP();
+    const otp = testLoginCodeFor(email) ?? generateOTP();
     const otpExpiry = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
 
     // Create new user with basic information and OTP

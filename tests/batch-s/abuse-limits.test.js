@@ -1,6 +1,6 @@
 // Bot / abuse limits (utils/rateLimit.js): sign-in codes per email and per
-// client IP, verify attempts, the internal-caller exemption and
-// RATE_LIMIT_ALLOW_IPS.
+// client IP, verify attempts, the newsletter, the internal-caller exemption
+// and RATE_LIMIT_ALLOW_IPS.
 //
 // Client addresses come from X-Forwarded-For: the test client connects over
 // loopback, which `trust proxy` trusts exactly like Caddy on the servers.
@@ -236,6 +236,7 @@ test("a MongoDB error lets requests through (logged once) and the limits return 
   const c = captureErrors();
   try {
     for (let i = 0; i < 3; i++) assert.equal((await sendCode(U.email, ip)).status, 200, `send ${i + 1} while the limiter cannot write`);
+    assert.notEqual((await call("POST", "/newsletter", { ip, body: { email: "failopen-news@example.test" } })).status, 429);
   } finally {
     c.restore();
     await db.command({ collMod: "rate_limits", validator: {} });
@@ -243,6 +244,24 @@ test("a MongoDB error lets requests through (logged once) and the limits return 
   assert.equal(c.lines.filter((l) => l.includes("[rate-limit]")).length, 1, c.lines.join("\n"));
   assert.equal((await sendCode(U.email, ip)).status, 200);
   assert.equal((await sendCode(U.email, ip)).status, 429, "counting again");
+});
+
+test("newsletter: bulk import is admin-only; public sign-up is 5 an hour per client IP", async () => {
+  const body = { emails: ["bulk-1@example.test", "bulk-2@example.test"] };
+  assert.equal((await call("POST", "/newsletter/bulk", { body })).status, 401);
+  const guest = await h.makeUser({ email: "limits-guest@example.test" });
+  assert.equal((await call("POST", "/newsletter/bulk", { body, token: h.userToken(guest) })).status, 403);
+  const admin = await h.makeAdmin({ email: "limits-news-admin@example.test" });
+  const ok = await call("POST", "/newsletter/bulk", { body, token: h.adminToken(admin) });
+  assert.equal(ok.status, 201, ok.text);
+
+  const ip = "198.51.100.21";
+  for (let i = 0; i < 5; i++) assert.equal((await call("POST", "/newsletter", { ip, body: { email: `news-${i}@example.test` } })).status, 201);
+  const sixth = await call("POST", "/newsletter", { ip, body: { email: "news-6@example.test" } });
+  assert.equal(sixth.status, 429);
+  assert.match(sixth.json.message, /try again later/i);
+  assert.ok(Number(sixth.headers["retry-after"]) > 0);
+  assert.equal((await call("POST", "/newsletter", { ip: "198.51.100.22", body: { email: "news-7@example.test" } })).status, 201);
 });
 
 test("RATE_LIMIT_ALLOW_IPS: listed addresses pass every limit, others are still limited, invalid entries are ignored and logged", async () => {
@@ -255,6 +274,7 @@ test("RATE_LIMIT_ALLOW_IPS: listed addresses pass every limit, others are still 
   }
   const ip = "203.0.113.6";
   for (let i = 0; i < 65; i++) assert.notEqual((await call("POST", "/login/verify-otp", { ip, body: { email: "ghost@example.test", otp: "123456" } })).status, 429);
+  for (let i = 0; i < 7; i++) assert.equal((await call("POST", "/newsletter", { ip, body: { email: `allow-news-${i}@example.test` } })).status, 201);
   // outside the /28, not listed: limited as usual
   assert.equal((await sendCode(U.email, "203.0.113.20")).status, 200);
   assert.equal((await sendCode(U.email, "203.0.113.20")).status, 429);

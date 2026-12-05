@@ -1,5 +1,6 @@
 const Newsletter = require("../models/Newsletter");
 const { sendEmail } = require("../utils/sendEmail");
+const { newsletterLimit } = require("../utils/rateLimit");
 
 exports.subscribeToNewsletter = async (req, res) => {
   const { email } = req.body;
@@ -9,6 +10,13 @@ exports.subscribeToNewsletter = async (req, res) => {
   }
 
   try {
+    // every new address costs a Brevo mail
+    const limited = await newsletterLimit(req);
+    if (limited) {
+      res.set("Retry-After", String(limited.retryAfter));
+      return res.status(429).json({ message: limited.message });
+    }
+
     const existingSubscription = await Newsletter.findOne({ email });
     if (existingSubscription) {
       return res.status(409).json({ message: "Email is already subscribed." });

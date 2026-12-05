@@ -125,10 +125,16 @@ async function codeVerifyLimit(req) {
   return retryAfter ? { retryAfter, code: "TOO_MANY_REQUESTS", message: "Too many attempts. Please try again later." } : null;
 }
 
+async function newsletterLimit(req) {
+  if (exempt(req.ip)) return null;
+  const retryAfter = await overLimit(`newsletter-ip:${req.ip}`, envNumber("NEWSLETTER_IP_PER_HOUR", 5), HOUR);
+  return retryAfter ? { retryAfter, code: "TOO_MANY_REQUESTS", message: "Too many sign-ups from this connection. Please try again later." } : null;
+}
+
 // 429 in the calling controller's own error shape (`fields` = its envelope).
 function refuse(res, refusal, fields = {}) {
   res.set("Retry-After", String(refusal.retryAfter));
   return res.status(429).json({ ...fields, success: false, code: refusal.code, message: refusal.message, statusCode: 429 });
 }
 
-module.exports = { envNumber, isInternal, codeSendLimit, codeVerifyLimit, refuse };
+module.exports = { envNumber, isInternal, codeSendLimit, codeVerifyLimit, newsletterLimit, refuse };

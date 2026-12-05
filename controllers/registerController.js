@@ -3,6 +3,7 @@ const User = require("../models/User");
 const { nameProblem, CONTACT_INFO_NOT_ALLOWED } = require("../utils/publicTextPolicy");
 const { generateOTP, sendOTP } = require("../utils/otpUtils");
 const { sendWelcomeMail } = require("../utils/sendWelcomeMail");
+const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
 const jwt = require("jsonwebtoken");
 
 const capitalize = (str) =>
@@ -47,6 +48,9 @@ const requestOTP = async (req, res) => {
           fields: { email, phoneNumber },
         });
       } else {
+        const limited = await codeSendLimit(req, email);
+        if (limited) return refuse(res, limited, { requestType: "REGISTRATION_OTP_REQUEST" });
+
         // Generate a new OTP and set expiry time
         const otp = generateOTP();
         const otpExpiry = new Date(Date.now() + 15 * 60 * 1000); // 15 minutes expiry
@@ -126,6 +130,11 @@ const requestOTP = async (req, res) => {
 
         // Save new user and send OTP
         // }
+        // A form the schema rejects is answered as before and uses none of
+        // the sender's codes; a refused code creates no account.
+        await user.validate();
+        const limited = await codeSendLimit(req, email);
+        if (limited) return refuse(res, limited, { requestType: "REGISTRATION_OTP_REQUEST" });
         await user.save();
         const name = user.firstName + " " + user.lastName;
         try {
@@ -189,6 +198,9 @@ const verifyOTP = async (req, res) => {
         statusCode: 400,
       });
     }
+
+    const limited = await codeVerifyLimit(req);
+    if (limited) return refuse(res, limited, { requestType: "REGISTRATION_OTP_VERIFICATION", error: true });
 
     // Find user by email
     const user = await User.findOne({ email });

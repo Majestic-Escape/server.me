@@ -57,6 +57,10 @@ async function start() {
     INVOICE_PDF_DISABLED: "1",
     BOOKING_HOLD_MINUTES: "30",
     OPS_FLAG_CACHE_MS: "0",
+    // The in-process catalogue cache (utils/httpCache.js memoryCache) would
+    // answer reads across the direct database writes these suites make;
+    // memory-cache.test.js turns it on for itself.
+    API_CACHE_MAX_ENTRIES: "0",
     NEXT_PUBLIC_ENV: "test",
     // Non-secret placeholders the app constructs clients from at import time.
     ...(REAL_SPACES

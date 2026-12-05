@@ -9,6 +9,7 @@ const site = require("../controllers/siteController");
 const authMiddleware = require("../middleware/authMiddleware");
 const cronAuth = require("../middleware/cronAuth");
 const { requireAdmin } = require("../middleware/authz");
+const { memoryCache } = require("../utils/httpCache");
 const { uploadLimits, rejectFile, handleUpload } = require("../utils/multipart");
 const { isSlot } = require("../services/siteHeroImage");
 const { MAX_UPLOAD_BYTES } = require("../services/siteHero");
@@ -33,7 +34,7 @@ const slotParam = (req, res, next) => {
   return next();
 };
 
-router.get("/hero", site.getPublicHero);
+router.get("/hero", memoryCache, site.getPublicHero);
 router.get("/admin/hero", ...admin, site.getAdminHero);
 router.get("/admin/hero/ops/:opId", ...admin, site.getOperation);
 router.post("/admin/hero/publish", ...admin, site.publish);
@@ -42,7 +43,7 @@ router.post("/admin/hero/restore-default", ...admin, site.restoreDefault);
 router.post("/admin/hero/:slot/draft", ...admin, slotParam, handleUpload(heroUpload.single("image")), site.stageDraft);
 router.delete("/admin/hero/:slot/draft", ...admin, slotParam, site.discardDraft);
 router.get("/cron/hero-sweep", cronAuth, site.cronSweep);
-router.get("/sections", site.getPublicSections);
+router.get("/sections", memoryCache, site.getPublicSections);
 router.get("/admin/sections", ...admin, site.getAdminSections);
 router.patch("/admin/sections", ...admin, site.updateSections);
 

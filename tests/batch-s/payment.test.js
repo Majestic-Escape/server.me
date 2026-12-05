@@ -267,7 +267,7 @@ test("only the booking's guest can create/verify; banned users are blocked; anon
   r = await createOrder(booking, { token: expired });
   assert.equal(r.status, 401);
   r = await createOrder(booking, { token: "not.a.jwt" });
-  assert.equal(r.status, 403);
+  assert.equal(r.status, 401);
 });
 
 test("gateway failure on order creation leaves no open order; a retry succeeds", async () => {

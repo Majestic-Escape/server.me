@@ -77,7 +77,7 @@ test("GET /prop-listing/:id — the owner and an admin read the stored address; 
 
   // a stale session is refused rather than silently served the public view
   const stale = await h.api("GET", path, { headers: { authorization: "Bearer not-a-token" } });
-  assert.equal(stale.status, 403);
+  assert.equal(stale.status, 401);
 });
 
 test("public GET /properties/:id carries no kycStatus / ban / __v; the admin document still does", async () => {

@@ -62,7 +62,7 @@ test("register: anonymous, user, host, banned, deleted, forged and expired calle
     ["host", HT, 403],
     ["banned admin", BT, 401],
     ["deleted admin", ghost, 401],
-    ["forged signature", forged, 403],
+    ["forged signature", forged, 401],
     ["expired admin token", expired, 401],
   ];
   for (const [label, token, status] of cases) {

@@ -101,11 +101,26 @@ const authMiddleware = async (req, res, next) => {
       });
     }
 
-    return res.status(403).json({
+    // A token that does not verify (signed with a rotated-out secret, malformed, not valid yet) is a dead
+    // session like an expired one: 401, the status the admin and the site sign out on. It used to be 403,
+    // which they read as "forbidden, still signed in", so a stale token left people on a dead page.
+    if (error.name === "JsonWebTokenError" || error.name === "NotBeforeError") {
+      return res.status(401).json({
+        success: false,
+        code: "AUTH_TOKEN_INVALID",
+        message: "Invalid token",
+        statusCode: 401,
+        requestType: req.method,
+      });
+    }
+
+    // Anything else is a fault on our side (database down while loading the user, ...), not a bad token.
+    // Saying so keeps clients from signing everyone out over a blip.
+    return res.status(500).json({
       success: false,
-      code: "AUTH_TOKEN_INVALID",
-      message: "Invalid token",
-      statusCode: 403,
+      code: "AUTH_VERIFICATION_ERROR",
+      message: "An error occurred while verifying the token",
+      statusCode: 500,
       requestType: req.method,
     });
   }

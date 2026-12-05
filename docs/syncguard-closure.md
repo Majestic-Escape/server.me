@@ -1,5 +1,7 @@
 # SyncGuard — Feature Closure Report
 
+> **Historical (October 2026).** This report was written when the API ran on Vercel. Since 2026-12-05 it runs on our two Oracle servers (see the private ops repo, [majestic-escape-ops `oracle/`](https://github.com/Majestic-Escape/majestic-escape-ops/tree/main/oracle)) with its settings in `/etc/majestic/api.env`. The Vercel crons became timers on the servers at the same times, plus a calendar sweep every 10 minutes, so the Vercel Hobby limits and costs below no longer apply.
+
 | | |
 |---|---|
 | Feature | **SyncGuard** — Majestic Escape's own OTA calendar-sync hub (replaces a paid channel manager for single-unit stays) |

@@ -458,6 +458,48 @@ test("notifications: tag batching for 0/1/19/20/21/100 ids; the site call carrie
   }
 });
 
+test("notifications: several site copies (one page cache per server) are each told; one failing copy is reported, not hidden", async () => {
+  const { notifyListingChanged, __setMock } = changed();
+  const ids = (n) => Array.from({ length: n }, () => new mongoose.Types.ObjectId());
+  const copies = [];
+  for (let i = 0; i < 2; i++) {
+    const c = { received: [], status: 200 };
+    c.server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (d) => (body += d));
+      req.on("end", () => {
+        c.received.push(JSON.parse(body).tags.length);
+        res.writeHead(c.status, { "content-type": "application/json" });
+        res.end("{}");
+      });
+    });
+    await new Promise((r) => c.server.listen(0, "127.0.0.1", r));
+    c.url = `http://127.0.0.1:${c.server.address().port}/api/revalidate`;
+    copies.push(c);
+  }
+  const saved = { url: process.env.SITE_REVALIDATE_URL, secret: process.env.REVALIDATE_SECRET };
+  __setMock(null);
+  process.env.SITE_REVALIDATE_URL = ` ${copies[0].url} , ${copies[1].url} `;
+  process.env.REVALIDATE_SECRET = "site-secret";
+  try {
+    const s = await notifyListingChanged(ids(25), "two-copies");
+    assert.deepEqual(copies.map((c) => c.received), [[20, 6], [20, 6]], "every copy gets every batch");
+    assert.equal(s.site.status, "ok");
+    assert.equal(s.site.done, 26);
+
+    copies[1].status = 503;
+    const f = await notifyListingChanged(ids(1), "one-copy-down");
+    assert.equal(f.site.status, "error", JSON.stringify(f.site));
+    assert.equal(f.site.failed, 503);
+    assert.deepEqual(copies[0].received.slice(-1), [2], "the healthy copy was still told");
+  } finally {
+    process.env.SITE_REVALIDATE_URL = saved.url;
+    process.env.REVALIDATE_SECRET = saved.secret;
+    __setMock({ calls: mockCalls() });
+    for (const c of copies) c.server.close();
+  }
+});
+
 // ---------------------------------------------------------------------------
 test("routes: status is the host's own stage (indexed, status-only); admin document, export, admin-filter and host-profile data are admin-only; ids validated", async () => {
   await ListingProperty().deleteMany({ host: { $in: [H._id, O._id] } });

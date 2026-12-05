@@ -1,17 +1,19 @@
-# Image pipeline — pre-generated display variants on the Spaces CDN
+# Image pipeline — pre-generated display variants on the media host
+
+> **Hosting note (2026-12-05).** The photos moved from DigitalOcean Spaces to the Cloudflare R2 bucket `majestic-escape-host-properties`. Visitors get them from `https://media.majesticescape.in`, an nginx cache on our Oracle servers in front of R2 (see the private ops repo, [majestic-escape-ops `oracle/`](https://github.com/Majestic-Escape/majestic-escape-ops/tree/main/oracle)). Keys and variants did not change. The API still reads the R2 credentials from the old names `DO_SPACES_KEY`, `DO_SPACES_SECRET` and `DO_SPACES_BUCKET` on purpose; `S3_ENDPOINT` points it at R2 and `MEDIA_BASE_URL` is the public host of new links. Links still stored on the old Spaces hosts parse to the same keys (`services/storage.js`). Below, "Spaces" and "Vercel" describe how this was built before the move.
 
 Listing photos and profile pictures used to be shown through Vercel's runtime
 Image Optimization (`/_next/image` → transform → Spaces master). The Hobby
 quota (5,000 transformations / month) ran out and every uncached photo
 answered `402` on both sites. Since this change a photo is a **sanitised
 master plus a fixed set of WebP display sizes**, all rendered at upload time by
-this API and served straight from the Spaces CDN. Viewing a photo involves no
-Vercel transformation, no server.me invocation, no database read and no
-Redis (this API has none).
+this API and served straight from the media host (the Spaces CDN until
+2026-12-05). Viewing a photo involves no image transformation, no server.me
+invocation, no database read and no Redis (this API has none).
 
 ```
 before   browser → /_next/image (Vercel optimizer, quota) → Spaces master
-after    browser → <bucket>.blr1.cdn.digitaloceanspaces.com/<master key>/v1/w<width>.webp
+now      browser → media.majesticescape.in/<master key>/v1/w<width>.webp (nginx cache on our servers, R2 behind it)
 ```
 
 ## Objects and naming (`services/storage.js`)
@@ -21,14 +23,12 @@ after    browser → <bucket>.blr1.cdn.digitaloceanspaces.com/<master key>/v1/w<
 | master | `listings/<ownerId>/<uuid>-<name>.<ext>` (legacy: `<timestamp>-<name>`) | `sanitizeImage()` output — metadata stripped, orientation baked, QR-checked, ≤ 6000 px, JPEG q85 / PNG / WebP q85 | `public, max-age=31536000, s-maxage=86400, immutable` |
 | variant | `<master key>/v1/w<width>.webp`, width ∈ 160 320 640 960 1280 1600 1920 2560 3840 | WebP from the master: Lanczos, never wider than the master, aspect and alpha kept, no metadata | same |
 
-Browsers keep an object for a year (`max-age`, `immutable`); the CDN edge
-re-checks the origin daily (`s-maxage` — the Spaces CDN honours it,
-measured: an object deleted at the origin stopped being served at the edge
-when `s-maxage` elapsed). So a deleted photo leaves every edge within 24 h
-even without a purge, and with a DigitalOcean API token (CDN scope) in
-`DO_API_TOKEN` the API purges the deleted objects at once
-(`storage.purgeCdn`). Before this change masters had no `Cache-Control` and
-relied on the Space's edge TTL setting.
+Browsers keep an object for a year (`max-age`, `immutable`). Our media cache
+keeps a copy for up to a day and Cloudflare in front of R2 another day, so a
+deleted photo can stay visible for up to about 2 days. There is no purge on
+R2: `storage.purgeCdn` only worked with a DigitalOcean API token
+(`DO_API_TOKEN`), so it now skips. Before this change masters had no
+`Cache-Control`.
 
 * The database stores the **master URL only** (`ListingProperty.photos[]`,
   `User.profilePicture`); variant URLs are derived, identically, by this API
@@ -115,21 +115,21 @@ for everything else). The production run of 2026-09-21 was done this way.
   `--recheck`, `--only=<substring>`, `--report=<file>`.
 * Reports dangling references (master missing), undecodable masters, masters
   that still carry metadata (→ `scripts/strip-image-metadata.js --apply`).
-* Needs `DO_SPACES_KEY/SECRET` for `--apply`/`--prune`; the database is never
-  written; nothing secret is printed.
+* Needs `DO_SPACES_KEY/SECRET` (the R2 keys, under their old names) and
+  `S3_ENDPOINT` for `--apply`/`--prune`; the database is never written;
+  nothing secret is printed.
 
 ## Site (`user.website`)
 
 `MediaImage` (`src/components/ui/media-image.tsx`) = `next/image` with the
-Spaces loader: next/image still builds the srcset from `sizes`, lazy-loads,
-reserves layout and preloads `priority` images; every candidate URL is a CDN
-variant. A missing variant (403 from Spaces — not negatively cached by the
-CDN) makes the `<img>` error once and re-render with the master served as-is,
+media loader (`src/lib/spaces-image.js`): next/image still builds the srcset from `sizes`, lazy-loads,
+reserves layout and preloads `priority` images; every candidate URL is a
+variant on the media host. A missing variant makes the `<img>` error once and re-render with the master served as-is,
 never through `/_next/image`; a missing master surfaces the caller's
 `onError` (the lightbox's "Image unavailable"). The shared `AvatarImage`
 serves profile pictures as 160/320 px variants; `MediaImg` covers raw
 previews. Static/foreign images keep the default next/image path (a custom
-global loader would have switched Vercel's optimizer off for them).
+global loader would have switched the optimizer off for them).
 
 Rollback: `NEXT_PUBLIC_IMAGE_VARIANTS=off` at build time (or revert the site
 deploy) puts every media image back on `/_next/image`; the objects in the

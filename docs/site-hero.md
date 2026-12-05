@@ -1,29 +1,30 @@
 # Homepage hero — admin-managed banner
 
+> **Hosting note (2026-12-05).** The API and the site now run on our two Oracle servers (see the private ops repo, [majestic-escape-ops `oracle/`](https://github.com/Majestic-Escape/majestic-escape-ops/tree/main/oracle)). The banner files live in the Cloudflare R2 bucket `majestic-escape-host-properties` and are served from `https://media.majesticescape.in`, an nginx cache on our servers. In production the site's `/_hero/…` rewrite forwards to that host, there is no Vercel edge cache, and the daily sweep is a timer on the servers. Vercel and Spaces details further down are historical.
+
 The home page banner used to be static files in the site repository: every
 change needed a developer, a build and a deploy. Admins now prepare the
 desktop and mobile artwork in **Settings → Homepage banner**, look at the
 real result, and publish; the site shows it within about a minute, without a
-deploy and without Vercel Image Optimization (whose quota is exhausted).
+deploy and without on-the-fly image optimization.
 
 ```
 admin   POST /api/v1/site/admin/hero/:slot/draft   (image → master + AVIF/WebP renditions, a draft)
         POST /api/v1/site/admin/hero/publish        (drafts → live, one transaction)
 site    GET  /api/v1/site/hero  (ISR, tag site-hero) → <picture> of the renditions, bundled banner otherwise
 visitor browser → majesticescape.in/_hero/<slot>/<uuid>.jpg/v1/w<width>.avif
-        (site rewrite, cached at Vercel's edge) → <bucket>.blr1.cdn.digitaloceanspaces.com/site/hero/…
+        (site rewrite) → media.majesticescape.in/site/hero/… (nginx cache on our servers, R2 behind it)
 ```
 
 **Delivery.** The site serves the renditions from its own domain (`/_hero/…`,
 a rewrite in user.website `next.config.ts` that forwards only the exact shape
-of a rendition to the Spaces CDN; `vercel.json` opts the path into Vercel's
-edge cache, which honours the objects' `s-maxage`). Measured locally, a
+of a rendition to the media host). Measured locally, a
 second origin costs a first visit a new connection before the LCP image
 (connect + TLS ≈ 100–250 ms on desktop, `tests/pw-final/evidence/site-hero-perf-notes.md`);
 the page's own connection has none. The objects are immutable, so a repeat
 visit makes no request at all (today's static files revalidate on every
-visit). The site's `HERO_DELIVERY=cdn` links the CDN directly instead; either
-way the first fallback step goes straight to the Spaces origin.
+visit). The site's `HERO_DELIVERY=cdn` links the media host directly instead;
+either way the first fallback step goes straight to the media host.
 
 A **banner** is two artworks — desktop (≥ 768 px) and mobile — and **one
 description** (alt text) that fits both. The first custom banner needs both;
@@ -32,7 +33,7 @@ both to the site's built-in banner. A custom/default mix never exists.
 
 ## What the API guarantees
 
-- **Admins only.** Every `/site/admin/*` route runs `[authMiddleware, requireAdmin]` before its own work; the public read has no admin data. What is parsed before authentication: the image upload is read only after it (multer is route middleware); JSON and urlencoded bodies — like on every route of this API — are parsed by the global parsers in `index.js` first (limit 50 MB there; on Vercel the platform's 4.5 MB request cap applies first), so a malformed anonymous JSON body is answered by the global error handler, not a 401.
+- **Admins only.** Every `/site/admin/*` route runs `[authMiddleware, requireAdmin]` before its own work; the public read has no admin data. What is parsed before authentication: the image upload is read only after it (multer is route middleware); JSON and urlencoded bodies — like on every route of this API — are parsed by the global parsers in `index.js` first (limit 50 MB there; Caddy in front of the API refuses bodies over 10 MB first), so a malformed anonymous JSON body is answered by the global error handler, not a 401.
 - **One lossy generation, measured quality.** Every output is encoded from one decoded, upright, cropped, flattened sRGB raster:
   - AVIF q60 effort 4 (primary) and WebP (`variantWebp` + smart chroma) for every rendition width;
   - a JPEG q95 4:4:4 master (long-term source, last-resort fallback);
@@ -60,7 +61,7 @@ A fixed encoder setting can't promise quality (or size) for artwork nobody has m
 | Designer mobile | ~16 s | every target met, within budget |
 | Grain-heavy 3840 px stress image | ~39 s | within every budget; 4 renditions below target — flagged |
 
-Before verification, a desktop draft took about 11 s. Durations on Vercel are unmeasured (deployment check).
+Before verification, a desktop draft took about 11 s.
 
 ## Routes
 
@@ -74,7 +75,7 @@ Before verification, a desktop draft took about 11 s. Durations on Vercel are un
 | `POST /site/admin/hero/publish` | 401 | 403 | 200 | `{opToken, expectedVersion, slots:{desktop?,mobile?}, alt}` |
 | `PATCH /site/admin/hero/alt` | 401 | 403 | 200 | `{opToken, expectedVersion, alt}`; custom banner only |
 | `POST /site/admin/hero/restore-default` | 401 | 403 | 200 | `{opToken, expectedVersion}`; drafts are kept |
-| `GET /site/cron/hero-sweep` | 401 | 401 | 401 | Vercel Cron (`Bearer CRON_SECRET`), daily 21:15 UTC |
+| `GET /site/cron/hero-sweep` | 401 | 401 | 401 | server timer (`Bearer CRON_SECRET`), daily 02:45 IST (21:15 UTC) |
 
 Error codes: `HERO_VERSION_CONFLICT`, `HERO_DRAFT_CHANGED`, `HERO_DRAFT_EXPIRED`, `HERO_WRONG_ENVIRONMENT`, `HERO_ACK_REQUIRED` (409), `HERO_BUSY` (409, `retryAfter`), `HERO_BOTH_SLOTS_REQUIRED`, `HERO_NO_SLOTS`, `INVALID_ALT`, `INVALID_FOCAL`, `INVALID_FIELDS` (400), `HERO_RATIO_CONFIRM`, `HERO_TOO_SMALL`, `IMAGE_NOT_ALLOWED`, `HERO_QUALITY_LIMIT`, `HERO_BYTE_BUDGET` (422, strict policy), `HEIC_NOT_SUPPORTED`, `ANIMATED_AVIF_NOT_SUPPORTED`, `UNSUPPORTED_FORMAT`, `UNSUPPORTED_FILE_TYPE` (415), `FILE_TOO_LARGE`, `IMAGE_TOO_LARGE` (413), `OP_TOKEN_*` (400/403), `OP_EXPIRED` (410), `OP_ID_REUSED` (422), `HERO_TOO_MANY_OPS` (429), `STORAGE_ERROR` (502), `HERO_TIMEOUT`, `HERO_OUTCOME_UNKNOWN`, `AUDIT_UNAVAILABLE`, `HERO_CLEANUP_BACKLOG` (503).
 
@@ -98,9 +99,9 @@ It deletes **only what this database recorded as its own and no longer needs** �
 - `retired`: live art that was replaced or restored away, and drafts that were replaced, discarded or expired, each recorded in the very update that let go of it; kept 24 h (cached pages, open tabs), then deleted;
 - `pending`: an image job's master key, recorded before its first upload and cleared by the install; what remains belongs to a job that crashed, timed out or failed and is deleted a day later.
 
-Anything the document still points at (the live pair, every draft) is never deleted; a live or draft URL that does not parse to a key stops the run; only keys under this environment's prefix are touched; a record is pulled only after a fresh listing confirms its objects are gone (a listing that ends early is an error, not a short list); a record naming keys outside this prefix is kept and counted (`foreign`) — it is another environment's to act on. Objects no record names are left alone and counted (`unrecorded`). A document that belongs to another environment is not swept at all (`skipped: "other-environment"`, nothing written). Once per window (compare-and-set on `lastSweepAt`); triggered by the daily cron, after a publish/restore and by an admin read (6 h window). By hand (dry run by default; a dry run writes nothing): `node scripts/site-hero-sweep.js --uri=… [--apply]` — against the **production** database run it as production: `SITE_HERO_PRODUCTION=1 node scripts/site-hero-sweep.js --uri=… [--apply]` (it prints the environment and prefix it runs as). Objects become *eligible* 24 h after they are let go of and are deleted by a later successful run — with the Hobby cron (once a day, ±59 min) that can take more than a day.
+Anything the document still points at (the live pair, every draft) is never deleted; a live or draft URL that does not parse to a key stops the run; only keys under this environment's prefix are touched; a record is pulled only after a fresh listing confirms its objects are gone (a listing that ends early is an error, not a short list); a record naming keys outside this prefix is kept and counted (`foreign`) — it is another environment's to act on. Objects no record names are left alone and counted (`unrecorded`). A document that belongs to another environment is not swept at all (`skipped: "other-environment"`, nothing written). Once per window (compare-and-set on `lastSweepAt`); triggered by the daily cron, after a publish/restore and by an admin read (6 h window). By hand (dry run by default; a dry run writes nothing): `node scripts/site-hero-sweep.js --uri=… [--apply]` — against the **production** database run it as production: `SITE_HERO_PRODUCTION=1 node scripts/site-hero-sweep.js --uri=… [--apply]` (it prints the environment and prefix it runs as). Objects become *eligible* 24 h after they are let go of and are deleted by a later successful run. With the daily timer that can take more than a day.
 
-**Environments.** Every environment shares the bucket, so only production writes `site/hero/` (the namespace the site reads): a Vercel production deployment (`VERCEL_ENV=production`) or an explicit `SITE_HERO_PRODUCTION=1` (a maintenance script run against the production database). Everything else — a developer's machine, a Vercel preview, a QA run — uses `SITE_HERO_PREFIX` when it is a valid `_qa/site/hero/<name>/`, otherwise `_qa/site/hero/dev/`. A non-production server therefore can neither overwrite nor sweep the live banner's objects, even with a copy of the production database. The admin page shows which namespace a server uses; a production server that shows `_qa/…` is missing `VERCEL_ENV` (set `SITE_HERO_PRODUCTION=1`).
+**Environments.** Every environment shares the bucket, so only production writes `site/hero/` (the namespace the site reads): a server with `VERCEL_ENV=production` (the old Vercel variable, still read) or `SITE_HERO_PRODUCTION=1` (also used by a maintenance script run against the production database). Everything else (a developer's machine, a QA run) uses `SITE_HERO_PREFIX` when it is a valid `_qa/site/hero/<name>/`, otherwise `_qa/site/hero/dev/`. A non-production server therefore can neither overwrite nor sweep the live banner's objects, even with a copy of the production database. The admin page shows which namespace a server uses; a production server that shows `_qa/…` needs `SITE_HERO_PRODUCTION=1` in `/etc/majestic/api.env`.
 
 The **document** is bound to an environment too: it records the prefix of the environment that created it (`namespace`). A server that is not production never changes a document of another namespace (`409 HERO_WRONG_ENVIRONMENT`, nothing written) and never sweeps it — so a laptop or a preview that points at the production database (a copied `.env`, a restored backup) can neither put up objects the live site can't show nor drop production's cleanup records. Production is authoritative: it takes over a document created under another namespace (e.g. by a production server before its environment variable was set). A document from before this rule is bound by its first change.
 
@@ -108,11 +109,11 @@ The real-bucket QA harness (`tests/batch-s/setup.js`, `E2E_REAL_SPACES=1`) refus
 
 ## Cost
 
-No new service, no Redis. Mongo: public read ≤ 1 op per CDN/data-cache miss (projected, ≈ 1 KB); a draft ≈ 13 ops including its state read; a publish ≈ 11; the admin page 2; an operation lookup 1 (≈ 0.3 KB); the sweep ≈ 6 plus 2 per expired draft, per day (one update pulls every confirmed record). Spaces: 2 formats × rendition widths + master per draft (≈ 15 PUTs desktop, ≈ 7 mobile), ≈ 1–4 MB per version, deleted a day after retirement.
+No new service, no Redis. Mongo: public read ≤ 1 op per CDN/data-cache miss (projected, ≈ 1 KB); a draft ≈ 13 ops including its state read; a publish ≈ 11; the admin page 2; an operation lookup 1 (≈ 0.3 KB); the sweep ≈ 6 plus 2 per expired draft, per day (one update pulls every confirmed record). Bucket: 2 formats × rendition widths + master per draft (≈ 15 PUTs desktop, ≈ 7 mobile), ≈ 1–4 MB per version, deleted a day after retirement.
 
 ## Rollout / kill switches
 
-Backward compatible: the public read returns nulls until something is published, and the site falls back to its bundled banner. *Restore bundled default* is the instant lever; the site's `HERO_DYNAMIC=off` (redeploy) ignores the API entirely; `HERO_DELIVERY=cdn` (redeploy) serves the renditions from the CDN host instead of the site's `/_hero` path. `SITE_HERO_PREFIX=_qa/site/hero/<run>/` isolates a QA run (see *Environments*). Tunables for tests: `SITE_HERO_LEASE_MS`, `SITE_HERO_BUDGET_MS`, `SITE_HERO_PUT_TIMEOUT_MS`, `SITE_HERO_WARMUP=off`, `SPACES_WRITE_PREFIX` (the QA harness), `LISTEN_HOST` (the e2e server), `SITE_HERO_BYTE_BUDGET_SCALE` (tests). Policy: `SITE_HERO_QUALITY_POLICY=strict` (see *Quality*).
+Backward compatible: the public read returns nulls until something is published, and the site falls back to its bundled banner. *Restore bundled default* is the instant lever; the site's `HERO_DYNAMIC=off` (next site release) ignores the API entirely; `HERO_DELIVERY=cdn` (next site release) serves the renditions from the media host instead of the site's `/_hero` path. `SITE_HERO_PREFIX=_qa/site/hero/<run>/` isolates a QA run (see *Environments*). Tunables for tests: `SITE_HERO_LEASE_MS`, `SITE_HERO_BUDGET_MS`, `SITE_HERO_PUT_TIMEOUT_MS`, `SITE_HERO_WARMUP=off`, `SPACES_WRITE_PREFIX` (the QA harness), `LISTEN_HOST` (the e2e server), `SITE_HERO_BYTE_BUDGET_SCALE` (tests). Policy: `SITE_HERO_QUALITY_POLICY=strict` (see *Quality*).
 
 ## Limits and follow-ups
 
@@ -121,5 +122,5 @@ Backward compatible: the public read returns nulls until something is published,
 - Animated GIF and WebP uploads use their first frame (with a notice). Animated AVIF (an image sequence, brand `avis`) cannot be decoded by this sharp build at all, so it is refused with `ANIMATED_AVIF_NOT_SUPPORTED` and asked for a still export.
 - Drafts are public-read under unguessable keys.
 - The listing pipeline still encodes variants from a re-encoded master (two generations); the hero's single-generation approach could be applied there.
-- Not measured on Vercel yet: a 3840 px draft's duration and memory (targets < 60 s, < 1 GB); the `/_hero` edge cache (expect `x-vercel-cache: HIT` after the first request per region).
-- `warmUp` after a publish fetches the AVIF renditions from the Spaces CDN edge nearest the server — not the site's `/_hero` edge cache that visitors hit (the first visitor per Vercel region still fills it).
+- A 3840 px draft's duration and memory in production: targets < 60 s, < 1 GB (not measured when this was written).
+- `warmUp` after a publish fetches the AVIF renditions from the media host (`storage.cdnUrl`), so a media cache has them before the first visitor asks.

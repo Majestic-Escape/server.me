@@ -70,7 +70,8 @@ Body policy for a host (`HOST_IMMUTABLE_LISTING_FIELDS`, both routes): `_id`, `h
 | `GET /ics/:secret.ics` | by secret | | | |
 
 ## Identity edge cases (tested)
-* Expired token → 401 `AUTH_TOKEN_EXPIRED`; malformed token → 403 `AUTH_TOKEN_INVALID` (unchanged middleware semantics).
+* Expired token → 401 `AUTH_TOKEN_EXPIRED`; a token that does not verify (bad signature such as one signed before a secret rotation, malformed, not valid yet) → 401 `AUTH_TOKEN_INVALID`. Both are 401 because the admin and the site sign out on 401 (403 means "signed in but not allowed"); it was 403 until 2026-12-05, which left a stale session on screen with an "Invalid token" toast.
+* A fault on our side while checking a valid token (database down) → 500 `AUTH_VERIFICATION_ERROR`, never 401/403, so no client signs people out over it.
 * User token with `tokenVersion` mismatch → 401 `TOKEN_INVALIDATED`.
 * Banned user → 403 `USER_BANNED` on every authenticated route (now including create-order/verify-payment).
 * Admin-shaped JWT whose id is not an `Admin` (or is banned) → 401; user token with a forged `admin: 1` claim → not admin (403 on admin routes).

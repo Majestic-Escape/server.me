@@ -7,12 +7,15 @@ let client = null;
 function getS3() {
   if (!client) {
     const AWS = require("aws-sdk");
-    const spacesEndpoint = new AWS.Endpoint(`${process.env.REGION}.digitaloceanspaces.com`);
+    // Photos moved to Cloudflare R2 (2026-12): S3_ENDPOINT is R2's S3 endpoint (region "auto", path-style
+    // requests). Without it the client talks to DigitalOcean Spaces as before.
+    const r2 = process.env.S3_ENDPOINT;
     client = new AWS.S3({
-      endpoint: spacesEndpoint,
+      endpoint: new AWS.Endpoint(r2 || `${process.env.REGION}.digitaloceanspaces.com`),
       accessKeyId: process.env.DO_SPACES_KEY,
       secretAccessKey: process.env.DO_SPACES_SECRET,
-      region: process.env.REGION,
+      region: r2 ? "auto" : process.env.REGION,
+      ...(r2 ? { s3ForcePathStyle: true } : {}),
       signatureVersion: "v4",
     });
   }

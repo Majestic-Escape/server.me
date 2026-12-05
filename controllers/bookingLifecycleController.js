@@ -791,7 +791,9 @@ exports.notifySweep = async (req, res) => {
   try {
     // also the daily backstop for booking upkeep (the 15-min calendar clock runs it too)
     const maintenance = await require("../services/bookingMaintenance").run();
-    return res.status(200).json({ success: true, summary: await notify.sweepUnsent(), maintenance });
+    const summary = await notify.sweepUnsent();
+    // a mail still undelivered fails the run, so the scheduler records it (the next run retries)
+    return res.status(summary.failed ? 500 : 200).json({ success: !summary.failed, summary, maintenance });
   } catch (err) {
     return handleError(res, err, "notifySweep error");
   }

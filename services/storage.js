@@ -44,14 +44,28 @@ function region() {
 function escapeRe(s) {
   return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+// Photos moved to Cloudflare R2 (2026-12): MEDIA_BASE_URL (https://media.majesticescape.in) is the public base of
+// new links. Links already stored on the two Spaces hosts still parse to the same keys, so deletes, ownership and
+// reference checks work for old and new links alike.
+function mediaHost() {
+  try {
+    const u = new URL(process.env.MEDIA_BASE_URL || "");
+    return u.protocol === "https:" ? u.host.toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
 function hosts() {
   const b = bucket().toLowerCase();
   const r = region().toLowerCase();
-  return [`${b}.${r}.digitaloceanspaces.com`, `${b}.${r}.cdn.digitaloceanspaces.com`];
+  const media = mediaHost();
+  return [`${b}.${r}.digitaloceanspaces.com`, `${b}.${r}.cdn.digitaloceanspaces.com`, ...(media ? [media] : [])];
 }
 // Regex usable in Mongo queries to find references to objects in our bucket.
 function spacesUrlRegex() {
-  return new RegExp("^https://" + escapeRe(bucket()) + "\\." + escapeRe(region()) + "(\\.cdn)?\\.digitaloceanspaces\\.com/", "i");
+  const spaces = escapeRe(bucket()) + "\\." + escapeRe(region()) + "(?:\\.cdn)?\\.digitaloceanspaces\\.com";
+  const media = mediaHost();
+  return new RegExp("^https://(?:" + spaces + (media ? "|" + escapeRe(media) : "") + ")/", "i");
 }
 
 // eslint-disable-next-line no-control-regex
@@ -106,10 +120,13 @@ function encodeKey(key) {
   return key.split("/").map(encodeURIComponent).join("/");
 }
 function publicUrl(key) {
-  return `https://${bucket()}.${region()}.digitaloceanspaces.com/${encodeKey(key)}`;
+  const media = mediaHost();
+  return media ? `https://${media}/${encodeKey(key)}` : `https://${bucket()}.${region()}.digitaloceanspaces.com/${encodeKey(key)}`;
 }
+// On R2 the media host is already Cloudflare's cache, so origin and CDN links are the same.
 function cdnUrl(key) {
-  return `https://${bucket()}.${region()}.cdn.digitaloceanspaces.com/${encodeKey(key)}`;
+  const media = mediaHost();
+  return media ? `https://${media}/${encodeKey(key)}` : `https://${bucket()}.${region()}.cdn.digitaloceanspaces.com/${encodeKey(key)}`;
 }
 
 // --- image variants ----------------------------------------------------------
@@ -257,8 +274,9 @@ async function putObject(key, body, contentType, { cacheControl = IMMUTABLE_CACH
   const onAbort = () => upload.abort();
   if (signal) signal.addEventListener("abort", onAbort, { once: true });
   try {
-    const result = await upload.promise();
-    return result.Location;
+    await upload.promise();
+    // The link comes from the key, not the SDK's Location: on R2 that is the private S3 endpoint.
+    return publicUrl(key);
   } catch (err) {
     if (signal && signal.aborted) throw abortError();
     throw err;
@@ -383,6 +401,8 @@ async function deleteObjects(keys, { allowProtected = false } = {}) {
 // objects from every edge at once instead of at the end of s-maxage. Needs a
 // DigitalOcean API token with CDN scope in DO_API_TOKEN (not the Spaces
 // keys); without it the call is skipped and the edge expiry applies.
+// shortcut: on R2 (no DO_API_TOKEN) deleted photos stay in Cloudflare's cache until s-maxage (1 day); add a
+// Cloudflare purge-by-URL call here if a deleted photo must vanish at once.
 let cdnEndpointId = null;
 async function purgeCdn(keys) {
   const unique = [...new Set((keys || []).filter((k) => typeof k === "string" && k))];

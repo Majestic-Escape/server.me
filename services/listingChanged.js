@@ -11,6 +11,8 @@
 // Callers are the write paths that change something a card or a stay page
 // shows (docs/batch-p-catalogue.md classifies every ListingProperty write).
 // This never throws and never blocks a response for more than the deadline.
+const { purgeMemory } = require("../utils/httpCache");
+
 const TAG_ALL = "listings";
 const SITE_BATCH = 20; // the site route accepts at most 20 tags per call
 const CDN_BATCH = 16; // Vercel's bulk purge limit per call
@@ -129,6 +131,7 @@ async function send(tags, reason) {
 // ids: listing ObjectIds (any number). reason: short code for the log.
 async function notifyListingChanged(ids, reason = "change") {
   const tags = tagsFor(Array.isArray(ids) ? ids : [ids]);
+  purgeMemory(tags); // this server's in-process copy (utils/httpCache.js)
   if (mock) {
     mock.calls.push({ tags, reason, batches: chunk(tags, SITE_BATCH).length });
     return { mocked: true };
@@ -140,6 +143,7 @@ async function notifyListingChanged(ids, reason = "change") {
 // route allow-lists the tags it accepts.
 async function notifyTags(tags, reason = "change") {
   const list = [...new Set((Array.isArray(tags) ? tags : [tags]).filter((t) => typeof t === "string" && t))];
+  purgeMemory(list);
   if (mock) {
     mock.calls.push({ tags: list, reason, batches: chunk(list, SITE_BATCH).length });
     return { mocked: true, reason, tags: list.length, cdn: { status: "mocked" }, site: { status: "mocked" } };

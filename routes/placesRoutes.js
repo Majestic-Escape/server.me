@@ -2,8 +2,9 @@
 const express = require("express");
 const router = express.Router();
 const placesController = require("../controllers/placesController");
+const { memoryCache } = require("../utils/httpCache");
 
-router.get("/index", placesController.getPlacesIndex);
-router.get("/stays", placesController.suggestStays);
+router.get("/index", memoryCache, placesController.getPlacesIndex);
+router.get("/stays", memoryCache, placesController.suggestStays);
 
 module.exports = router;

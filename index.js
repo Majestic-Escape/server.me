@@ -6,6 +6,10 @@ const mongoose = require("mongoose");
 
 require("dotenv").config();
 const app = express();
+// Caddy on each server replaces X-Forwarded-For with the real client address
+// and reaches the API over loopback (or the other server's Caddy over the
+// private network): trusting exactly those hops makes req.ip the client.
+app.set("trust proxy", process.env.TRUST_PROXY || "loopback, uniquelocal");
 
 // Middleware
 // app.use(cors());
@@ -95,6 +99,10 @@ app.use((req, res, next) => {
   res.set("Surrogate-Control", "no-store");
   next();
 });
+
+// Per-client-IP backstop for every route (utils/rateLimit.js); after CORS so
+// a browser can read the 429.
+app.use(require("./utils/rateLimit").backstop);
 
 const webhookRoutes = require("./routes/webhookRoutes");
 

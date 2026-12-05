@@ -72,7 +72,9 @@ const authController = {
     } catch (error) {
       console.error(error);
 
-      if (error.name === "TokenExpiredError") {
+      // A token that no longer verifies ends the session the same way as an expired one: the site signs out
+      // only on TOKEN_EXPIRED / USER_BANNED, so a bare 400 left people "signed in" after the secret rotation.
+      if (error.name === "TokenExpiredError" || error.name === "JsonWebTokenError" || error.name === "NotBeforeError") {
         return res.status(401).json({
           success: false,
           code: "TOKEN_EXPIRED",

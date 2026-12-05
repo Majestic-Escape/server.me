@@ -1,6 +1,7 @@
 // Bot / abuse limits (utils/rateLimit.js): sign-in codes per email and per
 // client IP, verify attempts, the newsletter, the per-IP backstop, the
-// internal-caller exemption and RATE_LIMIT_ALLOW_IPS.
+// /properties/static page size, the internal-caller exemption and
+// RATE_LIMIT_ALLOW_IPS.
 //
 // Client addresses come from X-Forwarded-For: the test client connects over
 // loopback, which `trust proxy` trusts exactly like Caddy on the servers.
@@ -269,6 +270,13 @@ test("newsletter: bulk import is admin-only; public sign-up is 5 an hour per cli
   assert.match(sixth.json.message, /try again later/i);
   assert.ok(Number(sixth.headers["retry-after"]) > 0);
   assert.equal((await call("POST", "/newsletter", { ip: "198.51.100.22", body: { email: "news-7@example.test" } })).status, 201);
+});
+
+test("/properties/static?limit is clamped to 100", async () => {
+  const r = await call("GET", "/properties/static?limit=100000");
+  assert.equal(r.status, 200);
+  assert.equal(r.json.resultsPerPage, 100);
+  assert.equal((await call("GET", "/properties/static")).json.resultsPerPage, 30, "default unchanged");
 });
 
 test("backstop: 600 requests a minute per client IP on every route, 120 on search / places / check-dates; then 429 + Retry-After", async () => {

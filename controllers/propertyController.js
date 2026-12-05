@@ -614,7 +614,8 @@ exports.getAllStaticProperties = async (req, res) => {
   try {
     // Get pagination parameters from query
     const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 30;
+    // public and was unbounded; no client sends a limit (the site's only caller uses the default)
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 30, 1), 100);
     const skip = (page - 1) * limit;
 
     // Get filter parameters

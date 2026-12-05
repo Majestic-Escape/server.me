@@ -100,6 +100,10 @@ app.use((req, res, next) => {
   next();
 });
 
+// Per-client-IP backstop for every route (utils/rateLimit.js); after CORS so
+// a browser can read the 429.
+app.use(require("./utils/rateLimit").backstop);
+
 const webhookRoutes = require("./routes/webhookRoutes");
 
 app.use(

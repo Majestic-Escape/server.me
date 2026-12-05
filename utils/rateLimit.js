@@ -137,4 +137,35 @@ function refuse(res, refusal, fields = {}) {
   return res.status(429).json({ ...fields, success: false, code: refusal.code, message: refusal.message, statusCode: 429 });
 }
 
-module.exports = { envNumber, isInternal, codeSendLimit, codeVerifyLimit, newsletterLimit, refuse };
+// --- per-process backstop (memory) -----------------------------------------
+// Every route: RATE_LIMIT_PER_MINUTE per client IP; the public search,
+// places and check-dates reads also RATE_LIMIT_SEARCH_PER_MINUTE. Fixed
+// one-minute windows, swept every minute. Each server counts its own share.
+const SEARCH = /^\/api\/v1\/(?:properties\/search-properties|places\/|booking\/check-dates\/)/i;
+const windows = new Map(); // `${bucket}:${ip}` → { count, resetAt }
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, w] of windows) if (w.resetAt <= now) windows.delete(key);
+}, 60 * 1000).unref();
+
+function bump(key, limit, now) {
+  if (!(limit > 0)) return 0;
+  let w = windows.get(key);
+  if (!w || w.resetAt <= now) windows.set(key, (w = { count: 0, resetAt: now + 60 * 1000 }));
+  w.count += 1;
+  return w.count > limit ? Math.max(1, Math.ceil((w.resetAt - now) / 1000)) : 0;
+}
+
+function backstop(req, res, next) {
+  const ip = req.ip;
+  if (exempt(ip)) return next();
+  const now = Date.now();
+  const retryAfter =
+    bump(`all:${ip}`, envNumber("RATE_LIMIT_PER_MINUTE", 600), now) ||
+    (SEARCH.test(req.path) ? bump(`search:${ip}`, envNumber("RATE_LIMIT_SEARCH_PER_MINUTE", 120), now) : 0);
+  if (!retryAfter) return next();
+  res.set("Retry-After", String(retryAfter));
+  return res.status(429).json({ success: false, code: "TOO_MANY_REQUESTS", message: "Too many requests. Please wait a minute and try again.", statusCode: 429 });
+}
+
+module.exports = { envNumber, isInternal, codeSendLimit, codeVerifyLimit, newsletterLimit, refuse, backstop };

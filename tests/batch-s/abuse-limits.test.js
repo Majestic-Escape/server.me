@@ -1,6 +1,6 @@
 // Bot / abuse limits (utils/rateLimit.js): sign-in codes per email and per
-// client IP, verify attempts, the newsletter, the internal-caller exemption
-// and RATE_LIMIT_ALLOW_IPS.
+// client IP, verify attempts, the newsletter, the per-IP backstop, the
+// internal-caller exemption and RATE_LIMIT_ALLOW_IPS.
 //
 // Client addresses come from X-Forwarded-For: the test client connects over
 // loopback, which `trust proxy` trusts exactly like Caddy on the servers.
@@ -18,6 +18,7 @@ const mongoose = require("mongoose");
 const h = require("./setup");
 
 const User = () => require("../../models/User");
+const ListingProperty = () => require("../../models/ListingProperty");
 
 const startupErrors = [];
 
@@ -77,6 +78,8 @@ test.before(async () => {
     c.restore();
   }
   startupErrors.push(...c.lines);
+  const host = await h.makeUser({ role: "host", email: "limits-host@example.test" });
+  await h.makeListing(host, { title: "Limits Villa A", address: { city: "Panaji", state: "Goa" } });
 });
 test.after(async () => h.stop());
 
@@ -188,6 +191,10 @@ test("internal callers (loopback, the private network) are never limited", async
     assert.equal((await sendCode(U.email, ip)).status, 200, ip);
   }
   for (let i = 0; i < 70; i++) assert.notEqual((await call("POST", "/login/verify-otp", { ip: "10.20.1.6", body: { email: "ghost@example.test", otp: "1" } })).status, 429);
+  for (let i = 0; i < 14; i++) {
+    const batch = await Promise.all(Array.from({ length: 50 }, () => call("GET", "/nope", { ip: "10.20.1.7" })));
+    assert.ok(batch.every((r) => r.status === 404), "the backstop exempts the private network");
+  }
 });
 
 test("two app instances on one database share the counts", async () => {
@@ -264,6 +271,30 @@ test("newsletter: bulk import is admin-only; public sign-up is 5 an hour per cli
   assert.equal((await call("POST", "/newsletter", { ip: "198.51.100.22", body: { email: "news-7@example.test" } })).status, 201);
 });
 
+test("backstop: 600 requests a minute per client IP on every route, 120 on search / places / check-dates; then 429 + Retry-After", async () => {
+  const ip = "198.51.100.30";
+  for (let i = 0; i < 12; i++) {
+    const batch = await Promise.all(Array.from({ length: 50 }, () => call("GET", "/nope", { ip })));
+    assert.ok(batch.every((r) => r.status === 404), `batch ${i + 1}`);
+  }
+  const over = await call("GET", "/nope", { ip });
+  assert.equal(over.status, 429);
+  assert.equal(over.json.success, false);
+  const wait = Number(over.headers["retry-after"]);
+  assert.ok(wait >= 1 && wait <= 60, `Retry-After ${over.headers["retry-after"]}`);
+  assert.equal((await call("GET", "/nope", { ip: "198.51.100.31" })).status, 404, "per client IP");
+
+  const L = await ListingProperty().findOne({ title: "Limits Villa A" }).lean();
+  const searcher = "198.51.100.32";
+  for (let i = 0; i < 120; i++) assert.equal((await call("GET", "/places/index", { ip: searcher })).status, 200, `search ${i + 1}`);
+  for (const url of ["/places/index", "/properties/search-properties?location=Panaji", `/booking/check-dates/${L._id}`, "/PLACES/stays?q=abc"]) {
+    const r = await call("GET", url, { ip: searcher });
+    assert.equal(r.status, 429, url);
+    assert.ok(Number(r.headers["retry-after"]) > 0);
+  }
+  assert.equal((await call("GET", "/properties/front/dynamic", { ip: searcher })).status, 200, "other routes keep the general limit");
+});
+
 test("RATE_LIMIT_ALLOW_IPS: listed addresses pass every limit, others are still limited, invalid entries are ignored and logged", async () => {
   for (const bad of ["not-an-ip", "10.0.0.0/99", "300.1.1.1"]) {
     assert.ok(startupErrors.some((l) => l.includes("RATE_LIMIT_ALLOW_IPS") && l.includes(bad)), `logged: ${bad}\n${startupErrors.join("\n")}`);
@@ -275,6 +306,11 @@ test("RATE_LIMIT_ALLOW_IPS: listed addresses pass every limit, others are still 
   const ip = "203.0.113.6";
   for (let i = 0; i < 65; i++) assert.notEqual((await call("POST", "/login/verify-otp", { ip, body: { email: "ghost@example.test", otp: "123456" } })).status, 429);
   for (let i = 0; i < 7; i++) assert.equal((await call("POST", "/newsletter", { ip, body: { email: `allow-news-${i}@example.test` } })).status, 201);
+  for (let i = 0; i < 13; i++) {
+    const batch = await Promise.all(Array.from({ length: 50 }, () => call("GET", "/nope", { ip })));
+    assert.ok(batch.every((r) => r.status === 404), `batch ${i + 1}`);
+  }
+  for (let i = 0; i < 125; i++) assert.equal((await call("GET", "/places/index", { ip })).status, 200, `search ${i + 1}`);
   // outside the /28, not listed: limited as usual
   assert.equal((await sendCode(U.email, "203.0.113.20")).status, 200);
   assert.equal((await sendCode(U.email, "203.0.113.20")).status, 429);

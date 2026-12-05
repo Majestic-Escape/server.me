@@ -5,6 +5,7 @@ const propertyController = require("../controllers/propertyController");
 const authMiddleware = require("../middleware/authMiddleware");
 const { requireAdmin } = require("../middleware/authz");
 const { validateParam } = require("../middleware/validateObjectId");
+const { memoryCache } = require("../utils/httpCache");
 const {
   requireListingHostOrAdmin,
   requireBodyListingHostOrAdmin,
@@ -14,10 +15,10 @@ const {
 } = require("../middleware/listingOwnership");
 // Batch S: listing mutations decide price/bookability -> host-or-admin only.
 const admin = [authMiddleware, requireAdmin];
-router.get("/", propertyController.getAllProperties);
+router.get("/", memoryCache, propertyController.getAllProperties);
 router.get("/static", propertyController.getAllStaticProperties);
-router.get("/dynamic", propertyController.getAllStays);
-router.get("/front/dynamic", propertyController.getFrontPageAllStays);
+router.get("/dynamic", memoryCache, propertyController.getAllStays);
+router.get("/front/dynamic", memoryCache, propertyController.getFrontPageAllStays);
 // A host's whole live portfolio by host id: admin only (no client uses it).
 router.get("/id-and-name/:id", ...admin, validateParam("id"), propertyController.getIdandName);
 router.get(
@@ -33,13 +34,13 @@ router.get(
   validateParam("id"),
   propertyController.getFilterActivePropertyById,
 );
-router.get("/countstays", propertyController.getPropertyCount);
+router.get("/countstays", memoryCache, propertyController.getPropertyCount);
 router.get("/admin-filter", ...admin, propertyController.getAdminFilter); // Batch P: was anonymous
-router.get("/search-properties", propertyController.getCustomSearch);
+router.get("/search-properties", memoryCache, propertyController.getCustomSearch);
 // "More stays hosted by …" / "Similar stays nearby" (docs/related-stays.md):
 // anonymous on purpose — the answer is edge-cached alike for everyone, so it
 // must never depend on who asks (no auth middleware here).
-router.get("/:id/related", validateParam("id"), propertyController.getRelatedStays);
+router.get("/:id/related", validateParam("id"), memoryCache, propertyController.getRelatedStays);
 // Public read with an entitled-caller upgrade (docs/listing-visibility.md):
 // soft auth — a stale or invalid token is anonymous, never a 401.
 router.get("/:id", authMiddleware.soft, validateParam("id"), propertyController.getPropertyById);

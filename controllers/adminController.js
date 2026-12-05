@@ -25,6 +25,7 @@ const adminAudit = require("../services/adminAudit");
 const { normalizeName, validateName } = require("../utils/names");
 const Configure = require("../models/Configure");
 const { generateOTP, sendAdminLoginOtp } = require("../utils/loginOtpUtils");
+const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
 const jwt = require("jsonwebtoken");
 
 // Constants
@@ -249,6 +250,9 @@ const requestOTP = async (req, res) => {
       });
     }
 
+    const limited = await codeSendLimit(req, email);
+    if (limited) return refuse(res, limited, { requestType: "LOGIN_OTP_REQUEST" });
+
     // Generate a new OTP and set expiry time
     const otp = generateOTP();
     const otpExpiry = new Date(Date.now() + 5 * 60 * 1000); // 5 minutes
@@ -300,6 +304,9 @@ const verifyOTP = async (req, res) => {
         statusCode: 400,
       });
     }
+
+    const limited = await codeVerifyLimit(req);
+    if (limited) return refuse(res, limited, { requestType: "LOGIN_OTP_VERIFICATION", error: true });
 
     // Find admin by email
     const { admin, ambiguous } = await adminByEmail(email);

@@ -582,10 +582,10 @@ test("cost: front/dynamic ≤ 2 ops, search with dates ≤ 5, countstays ≤ 1, 
 
   // lazy modules: not loaded by the booted app…
   const loaded = (name) => Object.keys(require.cache).some((k) => k.replace(/\\/g, "/").includes(`/node_modules/${name}/`));
-  assert.equal(loaded("aws-sdk"), false, "aws-sdk must not load at boot");
+  assert.equal(loaded("@aws-sdk/client-s3"), false, "the S3 SDK must not load at boot");
   assert.equal(loaded("puppeteer-core"), false, "puppeteer-core must not load at boot");
   assert.equal(loaded("@sparticuz/chromium"), false, "chromium must not load at boot");
-  // …and usable on first use: the invoice PDF module (stubbed renderer) and the real S3 client (offline URL signing)
+  // …and usable on first use: the invoice PDF module (stubbed renderer) and the real S3 client (offline config)
   process.env.INVOICE_PDF_DISABLED = "1";
   try {
     const pdf = await require("../../utils/generateInvoicePDF")("<h1>x</h1>");
@@ -595,9 +595,9 @@ test("cost: front/dynamic ≤ 2 ops, search with dates ≤ 5, countstays ≤ 1, 
   }
   assert.equal(loaded("puppeteer-core"), true, "first use loaded the module");
   const s3 = require("../../config/digitalOcean.config");
-  const signed = await new Promise((resolve, reject) => s3.getSignedUrl("putObject", { Bucket: "test-bucket", Key: "listings/x.jpg", Expires: 60 }, (err, url) => (err ? reject(err) : resolve(url))));
-  assert.match(signed, /^https:\/\/.*test-bucket.*listings\/x\.jpg\?/);
-  assert.equal(loaded("aws-sdk"), true);
+  assert.equal(typeof s3.putObject, "function");
+  assert.equal(await s3.config.region(), "blr1");
+  assert.equal(loaded("@aws-sdk/client-s3"), true);
 });
 
 // ---------------------------------------------------------------------------

@@ -202,6 +202,7 @@ test("lease: worker A outlives its lease, worker B takes over, A finishes late â
   assert.ok(await waitFor(async () => !!((await heroDoc()) || {}).lease));
   const leaseA = (await heroDoc()).lease.token;
   await h.sleep(1600); // A's lease expired
+  delete process.env.SITE_HERO_LEASE_MS; // only A's lease is meant to run out: B, slow on a busy machine, must not time out too
   storage().__mock.putDelayMs = 0;
   const b = await hh.stage(AT2, "mobile", MOB);
   assert.equal(b.status, 201, JSON.stringify(b.body));
@@ -391,6 +392,22 @@ test("races: two first publishes, publish vs restore, publish vs alt â€” exactly
   for (const id of winners) assert.equal(doc.receipts.filter((r) => r.opId === id).length, 1);
   const rows = await AdminAuditLog().countDocuments({ action: { $in: ["site.hero.publish", "site.hero.reset", "site.hero.alt"] }, createdAt: { $gte: new Date(Date.now() - 120000) } });
   assert.ok(rows >= 3, "each winner audited");
+});
+
+// The order a busy server often runs two "simultaneous" requests in: the
+// restore is committed before the publish reads the document. The publish
+// then sees no live banner, but its version is stale: a conflict, not "the
+// first banner needs both slots" (the races test above flaked on this).
+test("publish vs restore, restore first: the late publish is a version conflict (409), not 'both slots required' (400)", async () => {
+  await banner();
+  await hh.stage(AT, "desktop", DESK);
+  const [p, q] = [await hh.adminState(AT), await hh.adminState(AT2)];
+  const res = await h.api("POST", "/site/admin/hero/restore-default", { token: AT2, body: { opToken: q.opToken, expectedVersion: q.version } });
+  assert.equal(res.status, 200, JSON.stringify(res.body));
+  const pub = await h.api("POST", "/site/admin/hero/publish", { token: AT, body: { opToken: p.opToken, expectedVersion: p.version, slots: { desktop: p.draft.desktop.opId }, alt: "Late" } });
+  assert.equal(pub.status, 409, JSON.stringify(pub.body));
+  assert.equal(pub.body.code, "HERO_VERSION_CONFLICT");
+  assert.ok(!(await heroDoc()).receipts.some((r) => r.opId === opIdOf(p.opToken)), "the refused publish leaves no receipt");
 });
 
 test("expired draft vs publish: the publish is refused (HERO_DRAFT_EXPIRED) and the sweep removes the draft; run together, one consistent outcome", async () => {

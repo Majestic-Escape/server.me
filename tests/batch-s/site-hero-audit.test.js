@@ -533,7 +533,7 @@ test("INT-8: while a job runs, its id with another file is OP_ID_REUSED; the ver
 test("INT-9: a listing page marked truncated without a continuation token is an error, never a short listing", async () => {
   const cfgPath = require.resolve("../../config/digitalOcean.config");
   const saved = require.cache[cfgPath];
-  require.cache[cfgPath] = { id: cfgPath, filename: cfgPath, loaded: true, exports: { listObjectsV2: () => ({ promise: async () => ({ Contents: [{ Key: "a/1", Size: 1 }], IsTruncated: true }) }) } };
+  require.cache[cfgPath] = { id: cfgPath, filename: cfgPath, loaded: true, exports: { listObjectsV2: async () => ({ Contents: [{ Key: "a/1", Size: 1 }], IsTruncated: true }) } };
   process.env.SPACES_MOCK = "0";
   try {
     await assert.rejects(() => storage().listKeys("a/"), (e) => e.code === "LIST_INCOMPLETE");
@@ -680,7 +680,7 @@ test("sweep CLI: unknown arguments stop it; it prints the environment it runs as
   const before = await heroDoc();
   const { spawnSync } = require("child_process");
   const cli = (args, env) =>
-    spawnSync(process.execPath, ["scripts/site-hero-sweep.js", `--uri=${process.env.DB_URI}`, ...args], {
+    spawnSync(process.execPath, ["-r", "./tests/batch-s/no-autoindex.js", "scripts/site-hero-sweep.js", `--uri=${process.env.DB_URI}`, ...args], {
       cwd: require("path").resolve(__dirname, "../.."),
       env: { PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT, SPACES_MOCK: "1", JWT_SECRET: "x", DO_SPACES_BUCKET: "test-bucket", REGION: "blr1", ...env },
       encoding: "utf8",
@@ -703,6 +703,7 @@ test("sweep CLI: unknown arguments stop it; it prints the environment it runs as
     { s: before.lastSweepAt, r: before.retired.length, p: before.pending.length, v: before.version },
     "nothing written by any of the three",
   );
+  assert.deepEqual((await Admin().collection.indexes()).map((i) => i.name), ["_id_"], "the children built no schema indexes (SEC-H inserts duplicate admin e-mails)");
 });
 
 // --- batch 3: revoked / disabled / duplicate identities against the banner routes -------------

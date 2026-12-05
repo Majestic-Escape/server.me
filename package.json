@@ -15,12 +15,12 @@
   "author": "",
   "license": "ISC",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1174.0",
     "@getbrevo/brevo": "^2.2.0",
     "@sendinblue/client": "^3.3.1",
     "@sparticuz/chromium": "^143.0.4",
     "@vercel/functions": "^3.9.8",
     "agenda": "^5.0.0",
-    "aws-sdk": "^2.1692.0",
     "axios": "^1.7.5",
     "bcryptjs": "^2.4.3",
     "body-parser": "^1.20.2",
@@ -36,7 +36,6 @@
     "mongoose": "^7.8.1",
     "multer": "2.4.0",
     "node-cron": "^4.2.1",
-    "node-ical": "^0.20.1",
     "nodemon": "^3.1.9",
     "passport": "^0.7.0",
     "passport-jwt": "^4.0.1",
@@ -50,6 +49,7 @@
   "devDependencies": {
     "@types/node": "^22.20.3",
     "mongodb-memory-server": "^10.4.3",
+    "node-ical": "^0.27.6",
     "qrcode": "^1.5.4",
     "typescript": "^7.0.2"
   }

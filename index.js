@@ -1,4 +1,4 @@
-// Batch P: cold-start hygiene — aws-sdk v2 (~100 MB on disk) and puppeteer are
+// Batch P: cold-start hygiene — the S3 SDK and puppeteer are
 // required where they are used, not here; the boot line below is the evidence.
 const express = require("express");
 const bodyParser = require("body-parser");

@@ -738,8 +738,9 @@ async function publish(req, actor, body) {
 
   const selected = img.SLOT_NAMES.filter((s) => slots[s]);
   if (!selected.length) throw bad("HERO_NO_SLOTS", "Choose at least one draft to publish");
-  if (!doc.desktop && !doc.mobile && selected.length !== 2) throw bad("HERO_BOTH_SLOTS_REQUIRED", "The first custom banner needs both a desktop and a mobile image");
+  // Version first: a publish that lost to a restore must hear "changed by someone else", not "needs both slots".
   if ((doc.version || 0) !== expectedVersion) throw new HeroError(409, "HERO_VERSION_CONFLICT", "The banner was changed by someone else — reload and review again", { version: doc.version || 0 });
+  if (!doc.desktop && !doc.mobile && selected.length !== 2) throw bad("HERO_BOTH_SLOTS_REQUIRED", "The first custom banner needs both a desktop and a mobile image");
   for (const s of selected) {
     const d = draftOf(doc, s);
     if (!d || d.opId !== slots[s]) throw new HeroError(409, "HERO_DRAFT_CHANGED", `The ${s} draft was changed by someone else — reload and review again`, { slot: s });

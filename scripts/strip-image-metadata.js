@@ -46,12 +46,11 @@ async function fetchBytes(url) {
 async function headClass(key) {
   if (!process.env.DO_SPACES_KEY || !process.env.DO_SPACES_SECRET) return "unverified (no Spaces credentials for a signed HEAD)";
   try {
-    const s3 = require("../config/digitalOcean.config");
-    const h = await s3.headObject({ Bucket: process.env.DO_SPACES_BUCKET, Key: key }).promise();
-    return `exists but not public (${h.ContentLength} bytes) — make public-read after sanitising, or remove the reference`;
+    const h = await storage.headObject(key);
+    if (!h) return "missing — dangling reference (no object, nothing exposed; cleanup candidate)";
+    return `exists but not public (${h.size} bytes) — make public-read after sanitising, or remove the reference`;
   } catch (e) {
-    if (e.statusCode === 404 || e.code === "NotFound" || e.code === "NoSuchKey") return "missing — dangling reference (no object, nothing exposed; cleanup candidate)";
-    return `HEAD failed (${e.code || e.statusCode})`;
+    return `HEAD failed (${e.code || e.name})`;
   }
 }
 

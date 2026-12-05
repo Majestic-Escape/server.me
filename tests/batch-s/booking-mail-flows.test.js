@@ -20,10 +20,12 @@ const BREVO = "https://api.brevo.com/v3/smtp/email";
 // --- Brevo capture ---------------------------------------------------------
 const wire = []; // every request the app made to Brevo
 let failWhen = null; // (payload) => true → that send fails with a 503
+let hangWhen = null; // (payload) => true → that send never answers: the process "stops" mid-delivery
 function installBrevo() {
   const axios = require("axios");
   axios.post = async (url, payload, cfg) => {
     assert.equal(url, BREVO, "mail goes to the Brevo transactional endpoint only");
+    if (hangWhen && hangWhen(payload)) return new Promise(() => {});
     const rec = { url, payload, headers: cfg && cfg.headers, timeout: cfg && cfg.timeout };
     if (failWhen && failWhen(payload)) {
       wire.push({ ...rec, failed: true });
@@ -41,6 +43,7 @@ const mails = () => wire.filter((w) => !w.failed).map((w) => ({ to: w.payload.to
 const reset = () => {
   wire.length = 0;
   failWhen = null;
+  hangWhen = null;
 };
 const tplTo = (to) => mails().filter((m) => m.to === to).map((m) => m.tpl).sort((a, b) => a - b);
 const allTpl = () => mails().map((m) => m.tpl).sort((a, b) => a - b);
@@ -422,6 +425,95 @@ test("notify-sweep: mail trouble is retried on the next run without repeats; a c
   reset();
   assert.equal((await sweep()).body.summary.found, 0);
   assert.equal(mails().length, 0);
+});
+
+// A delivery whose process stopped part-way (function killed, redeploy, crash)
+// leaves its claim taken and never released. Once the claim's lease has run
+// out the sweep resumes it, mailing only those not yet mailed.
+const oid = (id) => new (require("mongoose").Types.ObjectId)(String(id));
+const expireLease = (id, field) => Booking().collection.updateOne({ _id: oid(id) }, { $set: { [`notifications.${field}`]: new Date(Date.now() - 60_000) } });
+async function stopMidDelivery(bookingId, stuckEmail, delivered) {
+  reset();
+  hangWhen = (p) => p.to[0].email === stuckEmail;
+  require("../../services/bookingNotifications").deliverOutstanding(bookingId).catch(() => {}); // never settles
+  for (let i = 0; i < 250 && mails().length < delivered; i++) await h.sleep(20);
+  hangWhen = null;
+}
+
+test("notify-sweep: payment mails that stopped part-way are resumed once the claim's lease runs out; nobody is mailed twice", async () => {
+  const L = await listing({ bookingType: { manual: false } });
+  const a = await book(L);
+  await pay(a);
+  await stopMidDelivery(a._id, HOST.email, 3);
+  assert.deepEqual(allTpl(), [35, 36, 36], "guest and admins were mailed before the stop");
+  const claimedAt = (await get(a._id)).notifications.paidAt;
+  assert.ok(claimedAt, "claim taken");
+
+  await ageBooking(a._id);
+  await sweep(); // (the instant confirmation step, pending on its own, may run here: it sends no mail)
+  assert.deepEqual(allTpl(), [35, 36, 36], "a claim inside its lease is never taken over: its delivery may still be running");
+
+  await expireLease(a._id, "paidLeaseUntil");
+  reset();
+  const r = await sweep();
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.equal(r.body.summary.completed, 1, JSON.stringify(r.body));
+  assert.deepEqual(allTpl(), [34], "only the host, whose mail never went out");
+  const row = await get(a._id);
+  assert.equal(+row.notifications.paidAt, +claimedAt, "paidAt keeps its first time (the calendar echo check reads it)");
+  assert.equal(row.notifications.paidLeaseUntil, undefined, "lease cleared once everything went out");
+  reset();
+  assert.equal((await sweep()).body.summary.found, 0, "nothing left");
+  assert.equal(mails().length, 0);
+});
+
+test("notify-sweep: a host approval whose voucher mails stopped part-way is resumed the same way", async () => {
+  const L = await listing({ bookingType: { manual: true } });
+  const b = await paidManual(L);
+  await Booking().updateOne({ _id: b._id }, { $set: { status: "confirmed" } }); // the host approved
+  await stopMidDelivery(b._id, G.email, 3);
+  assert.deepEqual(allTpl(), [18, 18, 19], "host and admins got their vouchers before the stop");
+
+  await ageBooking(b._id);
+  assert.equal((await sweep()).body.summary.found, 0, "a claim inside its lease is never taken over");
+
+  await expireLease(b._id, "confirmedLeaseUntil");
+  reset();
+  const r = await sweep();
+  assert.equal(r.body.summary.completed, 1, JSON.stringify(r.body));
+  assert.deepEqual(allTpl(), [10], "only the guest's voucher, which never went out");
+  assert.equal((await get(b._id)).notifications.confirmedLeaseUntil, undefined);
+  reset();
+  assert.equal((await sweep()).body.summary.found, 0);
+});
+
+test("notify-sweep: a claim taken before claim leases existed is never re-mailed", async () => {
+  const L = await listing({ bookingType: { manual: false } });
+  const a = await book(L);
+  await pay(a);
+  // an older build's claim: paidAt set, no lease, nothing recorded as sent
+  await Booking().collection.updateOne({ _id: oid(a._id) }, { $set: { "notifications.paidAt": new Date(Date.now() - 3600_000), "notifications.sent": [] } });
+  await ageBooking(a._id);
+  reset();
+  await sweep();
+  assert.equal(mails().length, 0, "no payment mail is sent again");
+  assert.deepEqual((await get(a._id)).notifications.sent, []);
+});
+
+test("notify-sweep: a run that could not deliver a mail answers 500, so the scheduler records a failure", async () => {
+  const L = await listing({ bookingType: { manual: false } });
+  const a = await book(L);
+  await pay(a);
+  await ageBooking(a._id);
+  reset();
+  failWhen = (p) => p.to[0].email === HOST.email;
+  const r = await sweep();
+  assert.equal(r.status, 500, JSON.stringify(r.body));
+  assert.equal(r.body.summary.failed, 1, JSON.stringify(r.body));
+  failWhen = null;
+  const again = await sweep();
+  assert.equal(again.status, 200, JSON.stringify(again.body));
+  assert.equal(again.body.summary.completed, 1);
 });
 
 // ---------------------------------------------------------------------------

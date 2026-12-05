@@ -242,7 +242,7 @@ function abortError() {
 }
 
 // Uploads one public-read object; resolves to its origin URL. An AbortSignal
-// really stops the request (ManagedUpload.abort()), it does not merely stop
+// really stops the request (the SDK's abortSignal), it does not merely stop
 // waiting for it; callers without a signal behave exactly as before.
 async function putObject(key, body, contentType, { cacheControl = IMMUTABLE_CACHE_CONTROL, signal } = {}) {
   if (signal && signal.aborted) throw abortError();
@@ -270,20 +270,18 @@ async function putObject(key, body, contentType, { cacheControl = IMMUTABLE_CACH
     return mock.locationStyle === "path" ? `https://${region()}.digitaloceanspaces.com/${bucket()}/${encodeKey(key)}` : publicUrl(key);
   }
   const s3 = require("../config/digitalOcean.config");
-  const upload = s3.upload({ Bucket: bucket(), Key: key, Body: body, ACL: "public-read", ContentType: contentType, CacheControl: cacheControl });
-  const onAbort = () => upload.abort();
-  if (signal) signal.addEventListener("abort", onAbort, { once: true });
   try {
-    await upload.promise();
+    // A single PUT: uploads are capped at a few MB, far below the 5 GB single-PUT limit. R2 ignores the ACL; Spaces needs it.
+    await s3.putObject({ Bucket: bucket(), Key: key, Body: body, ACL: "public-read", ContentType: contentType, CacheControl: cacheControl }, { abortSignal: signal });
     // The link comes from the key, not the SDK's Location: on R2 that is the private S3 endpoint.
     return publicUrl(key);
   } catch (err) {
     if (signal && signal.aborted) throw abortError();
     throw err;
-  } finally {
-    if (signal) signal.removeEventListener("abort", onAbort);
   }
 }
+
+const notFound = (e) => (e.$metadata && e.$metadata.httpStatusCode === 404) || e.name === "NotFound" || e.name === "NoSuchKey";
 
 // HEAD of one object: { size, contentType, cacheControl, etag, lastModified } or null when missing.
 async function headObject(key) {
@@ -294,10 +292,10 @@ async function headObject(key) {
   }
   const s3 = require("../config/digitalOcean.config");
   try {
-    const h = await s3.headObject({ Bucket: bucket(), Key: key }).promise();
+    const h = await s3.headObject({ Bucket: bucket(), Key: key });
     return { size: Number(h.ContentLength) || 0, contentType: h.ContentType || "", cacheControl: h.CacheControl || "", etag: h.ETag || "", lastModified: h.LastModified || null };
   } catch (e) {
-    if (e.statusCode === 404 || e.code === "NotFound" || e.code === "NoSuchKey") return null;
+    if (notFound(e)) return null;
     throw e;
   }
 }
@@ -312,10 +310,10 @@ async function getObject(key) {
   }
   const s3 = require("../config/digitalOcean.config");
   try {
-    const r = await s3.getObject({ Bucket: bucket(), Key: key }).promise();
-    return { body: Buffer.isBuffer(r.Body) ? r.Body : Buffer.from(r.Body), contentType: r.ContentType || "" };
+    const r = await s3.getObject({ Bucket: bucket(), Key: key });
+    return { body: Buffer.from(await r.Body.transformToByteArray()), contentType: r.ContentType || "" };
   } catch (e) {
-    if (e.statusCode === 404 || e.code === "NotFound" || e.code === "NoSuchKey") return null;
+    if (notFound(e)) return null;
     throw e;
   }
 }
@@ -334,7 +332,7 @@ async function listKeys(prefix, { limit = Infinity } = {}) {
   const out = [];
   let token;
   do {
-    const page = await s3.listObjectsV2({ Bucket: bucket(), Prefix: prefix, ContinuationToken: token, MaxKeys: 1000 }).promise();
+    const page = await s3.listObjectsV2({ Bucket: bucket(), Prefix: prefix, ContinuationToken: token, MaxKeys: 1000 });
     for (const o of page.Contents || []) out.push({ key: o.Key, size: Number(o.Size) || 0, lastModified: o.LastModified || null });
     // A truncated page without a continuation token would silently end the
     // listing early — callers (the sweep's confirmation) must not act on it.
@@ -380,9 +378,7 @@ async function deleteObjects(keys, { allowProtected = false } = {}) {
   for (let i = 0; i < unique.length; i += 1000) {
     const batch = unique.slice(i, i + 1000);
     try {
-      const result = await s3
-        .deleteObjects({ Bucket: bucket(), Delete: { Objects: batch.map((Key) => ({ Key })), Quiet: false } })
-        .promise();
+      const result = await s3.deleteObjects({ Bucket: bucket(), Delete: { Objects: batch.map((Key) => ({ Key })), Quiet: false } });
       const errored = new Set();
       for (const e of result.Errors || []) {
         errored.add(e.Key);
@@ -390,7 +386,8 @@ async function deleteObjects(keys, { allowProtected = false } = {}) {
       }
       for (const key of batch) if (!errored.has(key)) out.deleted.push(key);
     } catch (err) {
-      for (const key of batch) out.failed.push({ key, code: err.code || "RequestFailed", message: err.message });
+      // v3 names S3 errors in err.name (InternalError, AccessDenied…); network errors keep err.code (ECONNREFUSED…)
+      for (const key of batch) out.failed.push({ key, code: err.code || err.name || "RequestFailed", message: err.message });
     }
   }
   return out;

@@ -49,17 +49,18 @@ test("spacesUrlRegex finds references on every host of our bucket and on nothing
   }
 });
 
-test("S3 client: R2 endpoint, region auto and path-style with S3_ENDPOINT; Spaces otherwise", () => {
+test("S3 client: R2 endpoint, region auto and path-style with S3_ENDPOINT; Spaces otherwise", async () => {
   const load = (env) => {
     freshStorage(env);
     delete require.cache[require.resolve("../../config/digitalOcean.config")];
     return require("../../config/digitalOcean.config").getS3();
   };
   const r2 = load({ S3_ENDPOINT: "https://acct.r2.cloudflarestorage.com" });
-  assert.equal(r2.endpoint.host, "acct.r2.cloudflarestorage.com");
-  assert.equal(r2.config.region, "auto");
-  assert.equal(r2.config.s3ForcePathStyle, true);
+  assert.deepEqual([(await r2.config.endpoint()).hostname, (await r2.config.endpoint()).protocol], ["acct.r2.cloudflarestorage.com", "https:"]);
+  assert.equal(await r2.config.region(), "auto");
+  assert.equal(r2.config.forcePathStyle, true);
   const spaces = load({});
-  assert.equal(spaces.endpoint.host, "blr1.digitaloceanspaces.com");
-  assert.equal(spaces.config.region, "blr1");
+  assert.deepEqual([(await spaces.config.endpoint()).hostname, (await spaces.config.endpoint()).protocol], ["blr1.digitaloceanspaces.com", "https:"]);
+  assert.equal(await spaces.config.region(), "blr1");
+  assert.equal(spaces.config.forcePathStyle, false, "virtual-hosted: <bucket>.blr1.digitaloceanspaces.com");
 });

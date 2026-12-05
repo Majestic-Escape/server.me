@@ -533,7 +533,7 @@ test("INT-8: while a job runs, its id with another file is OP_ID_REUSED; the ver
 test("INT-9: a listing page marked truncated without a continuation token is an error, never a short listing", async () => {
   const cfgPath = require.resolve("../../config/digitalOcean.config");
   const saved = require.cache[cfgPath];
-  require.cache[cfgPath] = { id: cfgPath, filename: cfgPath, loaded: true, exports: { listObjectsV2: () => ({ promise: async () => ({ Contents: [{ Key: "a/1", Size: 1 }], IsTruncated: true }) }) } };
+  require.cache[cfgPath] = { id: cfgPath, filename: cfgPath, loaded: true, exports: { listObjectsV2: async () => ({ Contents: [{ Key: "a/1", Size: 1 }], IsTruncated: true }) } };
   process.env.SPACES_MOCK = "0";
   try {
     await assert.rejects(() => storage().listKeys("a/"), (e) => e.code === "LIST_INCOMPLETE");

@@ -187,7 +187,8 @@ test("request-to-book: pending mails → host approves → voucher mails; host r
 // Cancellation matrix: money, inventory, recipients
 // ---------------------------------------------------------------------------
 const CASES = [
-  { label: "host terminates", path: "/booking/host/terminate", who: () => HT, tpls: [13, 14, 15], refund: true },
+  // a host cancellation keeps the nights blocked (Airbnb's rule, tests/batch-s/host-cancel-reason.test.js)
+  { label: "host terminates", path: "/booking/host/terminate", who: () => HT, tpls: [13, 14, 15], refund: true, datesStayBlocked: true },
   { label: "admin cancels", path: "/booking/admin/cancel", who: () => AT, tpls: [32, 33, 31], refund: true },
   { label: "guest cancels inside the flexible window", path: "/booking/user/terminate", who: () => GT, tpls: [22, 20, 21], refund: true, startsIn: 20 },
   // inside the moderate 7-day window, before the check-in day (from then on only an admin can cancel)
@@ -218,9 +219,9 @@ for (const c of CASES) {
     const again = await h.api("PATCH", c.path, { token: c.who(), body: { bookingId: b._id } });
     assert.equal(again.status, 409);
     assert.equal(mails().length, 0);
-    // the dates are bookable again
+    // the dates are bookable again (except after a host cancellation: blocked)
     const rebook = await h.api("POST", "/booking/", { token: h.userToken(await h.makeUser()), body: h.bookingBody(L, { checkIn: h.day(c.startsIn !== undefined ? c.startsIn : base), checkOut: h.day((c.startsIn !== undefined ? c.startsIn : base) + 2) }) });
-    assert.equal(rebook.status, 201, JSON.stringify(rebook.body));
+    assert.equal(rebook.status, c.datesStayBlocked ? 409 : 201, JSON.stringify(rebook.body));
   });
 }
 

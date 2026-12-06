@@ -23,25 +23,8 @@ function noteFailure(name, err) {
   console.error(`[ops-log] ${name} write failed`, err && (err.code || err.name || err.message));
 }
 
-// C0/C1 controls, and the Unicode line/paragraph separators (built from code points: a raw U+2028 in source breaks a regex literal)
-const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]+/g;
-const SEPARATORS = new RegExp(`[${String.fromCharCode(0x2028, 0x2029)}]+`, "g");
-
-/** A bounded one-line string without control characters; undefined when empty. */
-function clean(value, max) {
-  if (value === undefined || value === null) return undefined;
-  const text = String(value).replace(CONTROL_CHARS, " ").replace(SEPARATORS, " ").replace(/ {2,}/g, " ").trim();
-  return text ? text.slice(0, max) : undefined;
-}
-
-const finite = (n) => (Number.isFinite(Number(n)) && n !== null && n !== "" ? Number(n) : undefined);
-
-/** Drops undefined keys: the driver would store them as null. */
-function compact(doc) {
-  const out = {};
-  for (const [k, v] of Object.entries(doc)) if (v !== undefined) out[k] = v;
-  return out;
-}
+const { clean, finite, compact, scrub, cappedJson, multiline, cleanSecret } = require("./logCapture");
+const requestContext = require("./requestContext");
 
 // --- daily budgets (per server process, per UTC day) -------------------------
 const days = new Map(); // bucket -> { day, n }
@@ -60,6 +43,23 @@ function takeDaily(bucket, max) {
     return false;
   }
   b.n += 1;
+  return true;
+}
+
+/** True while today's byte budget has room for `n` more bytes; counts the take. */
+function takeBytes(bucket, n, max) {
+  if (!(max > 0)) return false;
+  const day = today();
+  let b = days.get(bucket);
+  if (!b || b.day !== day) days.set(bucket, (b = { day, n: 0, warned: false }));
+  if (b.n + n > max) {
+    if (!b.warned) {
+      b.warned = true; // report once per day
+      console.warn(`[ops-log] daily budget of ${max} bytes reached for "${bucket}"; rows lose their heavy fields, then are dropped, until tomorrow`);
+    }
+    return false;
+  }
+  b.n += n;
   return true;
 }
 
@@ -82,7 +82,29 @@ async function flush() {
   await Promise.allSettled([...pending]);
 }
 
+// --- the call behind a row ---------------------------------------------------
+/** The matched route pattern ("/api/v1/guests/ban/:id"); an unmatched URL (a bot probe) falls back to its sanitized path. */
+function routeOf(req) {
+  const matched = req && req.route;
+  if (matched && typeof matched.path === "string") return `${req.baseUrl || ""}${matched.path === "/" ? "" : matched.path}` || "/";
+  return normalizePath((req && (req.originalUrl || req.url)) || "");
+}
+/** Which call is being handled: its id and what it was (method, route, who made it), or undefined in a background job. */
+function currentCall() {
+  const ctx = requestContext.current();
+  if (!ctx) return undefined;
+  const req = ctx.req;
+  const actor = req && req.actor;
+  return {
+    rid: clean(ctx.rid, 32),
+    trigger: req ? compact({ method: clean(req.method, 10), route: clean(routeOf(req), 120), actorKind: actor ? clean(actor.kind, 12) : "anonymous", actorId: actor ? clean(actor.id, 40) : undefined }) : undefined,
+  };
+}
+
 // --- email log ---------------------------------------------------------------
+// A row says who a mail went to, from whom, what it was and what the provider answered. What a mail
+// CONTAINS depends on its kind: a template mail keeps the values filled in (secrets hidden, bounded), a
+// server-built notification keeps its text, a sign-in code mail keeps nothing at all.
 function logEmail(row) {
   try {
     if (row.status === "blocked" || row.status === "skipped") {
@@ -99,9 +121,14 @@ function logEmail(row) {
       provider: clean(row.provider, 20),
       messageId: clean(row.messageId, 200),
       httpStatus: finite(row.httpStatus),
-      error: clean(row.error, 300),
+      error: cleanSecret(row.error, 300),
       attachments: finite(row.attachments) || undefined,
       ms: finite(row.ms),
+      from: clean(row.from, 200),
+      params: row.kind === "template" && row.params && typeof row.params === "object" ? cappedJson(scrub(row.params, { maxKeys: 40, maxString: 200 }), 2000) : undefined,
+      text: row.kind === "notification" ? multiline(row.text, 2000) : undefined,
+      errorCode: clean(row.errorCode, 60),
+      ...(currentCall() || {}),
     });
   } catch (err) {
     noteFailure("EmailLog", err);
@@ -116,6 +143,10 @@ function logEmail(row) {
 //      critical: 5xx and slow requests; normal: other 4xx and writes; low: 404, 429 and sampled reads;
 //  - everything but a server error is rationed per client address per minute
 //    (REQUEST_LOG_PER_IP_PER_MINUTE, default 10), so one noisy client cannot fill a budget;
+//  - a row carries the whole call (path, query, headers, body, answer, error: services/logCapture.js
+//    decides what may be kept), built only after the gates above let the row through; the rows of a day
+//    may not exceed REQUEST_LOG_DAILY_BYTES (default 5 MB per server): when the room runs short the
+//    heavy fields (body, answer, error, headers) go first, then the row;
 //  - rows wait in a bounded buffer and are written in ONE insertMany per
 //    flush (every REQUEST_LOG_FLUSH_MS, default 5 s, or at 100 rows): a request never waits for the database.
 // A budget of 0 records none of that kind. REQUEST_LOG=off turns the log off.
@@ -131,6 +162,7 @@ function cfg() {
     slowMs: num("REQUEST_LOG_SLOW_MS", 1000),
     daily: num("REQUEST_LOG_DAILY_MAX", 4000),
     perIp: num("REQUEST_LOG_PER_IP_PER_MINUTE", 10),
+    dailyBytes: num("REQUEST_LOG_DAILY_BYTES", 5000000),
     flushMs: Math.max(50, num("REQUEST_LOG_FLUSH_MS", 5000)),
   };
   cfgCache = { at: now, v };
@@ -227,6 +259,33 @@ async function flushRequests() {
   }
 }
 
+// the fields that make a row large: they are dropped, in this order, when the day's byte budget runs short
+const HEAVY = ["body", "reply", "err", "headers", "query"];
+const rowBytes = (row) => Buffer.byteLength(JSON.stringify(row));
+
+/** What the lazy `detail()` of a kept row may add: each value bounded again here, so this is the one place that sets the limits. */
+function detailFields(d) {
+  if (!d || typeof d !== "object") return {};
+  const err = d.err && typeof d.err === "object" ? { name: clean(d.err.name, 60), message: cleanSecret(d.err.message, 300), stack: Array.isArray(d.err.stack) ? d.err.stack.slice(0, 7).map((l) => clean(l, 160)).filter(Boolean) : undefined } : undefined;
+  return {
+    rid: clean(d.rid, 32),
+    server: clean(d.server, 40),
+    path: clean(d.path, 300),
+    query: d.query && typeof d.query === "object" ? d.query : undefined,
+    host: clean(d.host, 100),
+    country: clean(d.country, 2),
+    ray: clean(d.ray, 40),
+    headers: d.headers && typeof d.headers === "object" ? d.headers : undefined,
+    reqBytes: finite(d.reqBytes),
+    resBytes: finite(d.resBytes),
+    body: d.body && typeof d.body === "object" ? d.body : undefined,
+    bodyHidden: d.bodyHidden ? true : undefined,
+    message: cleanSecret(d.message, 300),
+    reply: d.reply && typeof d.reply === "object" ? d.reply : undefined,
+    err,
+  };
+}
+
 /** One finished request (see the block comment above for what is kept). Never throws. */
 function logRequest(info) {
   try {
@@ -239,7 +298,15 @@ function logRequest(info) {
     }
     if (bucket !== "critical" && !takeIp(info.ip, c.perIp)) return;
     if (!takeDaily(`requests-${bucket}`, Math.floor(c.daily * SHARE[bucket]))) return;
-    enqueueRequest({
+    let extra = {};
+    if (typeof info.detail === "function") {
+      try {
+        extra = detailFields(info.detail());
+      } catch (err) {
+        noteFailure("ApiRequestLog detail", err); // the row is still written, without its detail
+      }
+    }
+    const row = compact({
       at: new Date(),
       method: clean(info.method, 10),
       route: clean(info.route, 120),
@@ -247,11 +314,21 @@ function logRequest(info) {
       ms: finite(info.ms),
       ip: maskIp(info.ip),
       internal: !!info.internal,
-      ua: clean(info.ua, 120),
+      ua: clean(info.ua, 300),
       actorKind: clean(info.actorKind, 12),
       actorId: clean(info.actorId, 40),
       code: clean(info.code, 60),
+      ...extra,
     });
+    let size = rowBytes(row);
+    for (const field of ["", ...HEAVY]) {
+      if (field) {
+        if (row[field] === undefined) continue;
+        delete row[field];
+        size = rowBytes(row);
+      }
+      if (takeBytes("requests-bytes", size, c.dailyBytes)) return enqueueRequest(row);
+    }
   } catch (err) {
     noteFailure("ApiRequestLog", err);
   }
@@ -314,6 +391,7 @@ module.exports = {
   finite,
   compact,
   takeDaily,
+  takeBytes,
   writeNow,
   flush,
   logEmail,
@@ -323,6 +401,8 @@ module.exports = {
   ensureIndexes,
   maskIp,
   normalizePath,
+  routeOf,
+  currentCall,
   __resetConfig,
   __resetBudgets,
 };

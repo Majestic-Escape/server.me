@@ -369,8 +369,17 @@ async function securePermanent({ propertyId, bookingId, nights, now = new Date()
   return { ok: true, reclaimed: true };
 }
 
+// Hands every night a booking still holds to another booking, row by row in
+// place (each row is conditional on still being the giver's), so the nights are
+// never free in between. Returns how many rows moved.
+async function transferNights(fromId, toId, kind) {
+  const res = await BookingNight.updateMany({ bookingId: fromId }, { $set: { bookingId: toId, kind, expiresAt: null } });
+  return res.modifiedCount || 0;
+}
+
 module.exports = {
   DAY_MS,
+  transferNights,
   HOLD_MINUTES,
   utcDay,
   nightsBetween,

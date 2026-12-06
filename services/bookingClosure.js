@@ -13,6 +13,7 @@ const Payment = require("../models/Payment");
 const inventory = require("./inventory");
 const refunds = require("./refunds");
 const attention = require("./attention");
+const { zeroQuote } = require("./pricing");
 
 const TERMINAL = ["rejected", "cancelled"];
 
@@ -45,8 +46,32 @@ async function oweAndSettle(booking, closedReason, now) {
 // booking: the document the decision was made on. Returns
 //   { ok: true, booking, refund, paymentRowId, refundUnclear } or { ok: false } (it changed meanwhile).
 // label: the action's name in the review queue's record (e.g. "admin-cancel").
-async function closeBooking({ booking, nextStatus, closedReason, refund, by = "system", label, now = new Date(), filter = {} }) {
-  const set = { status: nextStatus, closedReason, closedAt: now, holdExpiresAt: null, updatedAt: now, refundDecision: refund ? "full" : "none" };
+// A host who cancels a confirmed stay keeps its nights closed (Airbnb's rule:
+// no cancelling to resell the dates): a host calendar block takes the nights
+// over in place, so they are never bookable in between. Only an admin can
+// reopen it (controllers/bookingLifecycleController.js unblockDates). Safe to
+// run again: the booking carries blockNights, so if this stops part-way the
+// nights stay with the cancelled stay (still closed) and reconcile() finishes
+// it into the same block, never a second one.
+async function keepNightsBlocked(closed, now) {
+  const nights = inventory.nightsBetween(closed.checkIn, closed.checkOut);
+  let block = await Booking.findOne({ blockFor: closed._id, action: "host" });
+  if (!block) {
+    const quote = zeroQuote(nights.length);
+    block = await Booking.create({
+      userId: closed.hostId, hostId: closed.hostId, propertyId: closed.propertyId, source: "local", action: "host",
+      checkIn: closed.checkIn, checkOut: closed.checkOut, nights: nights.length, guests: 1, adults: 1, children: 0, infants: 0,
+      price: 0, subTotal: 0, currency: "INR", cancellationPolicy: closed.cancellationPolicy, status: "confirmed", paymentStatus: "paid",
+      quote: { basePrice: quote.basePrice, nights: quote.nights, subTotalPaise: quote.subTotalPaise, serviceFeePaise: quote.serviceFeePaise, gstPaise: quote.gstPaise, totalPaise: quote.totalPaise, currency: "INR" },
+      holdExpiresAt: null, blockFor: closed._id, createdAt: now, updatedAt: now,
+    });
+  }
+  await inventory.transferNights(closed._id, block._id, "block");
+  return block;
+}
+
+async function closeBooking({ booking, nextStatus, closedReason, refund, by = "system", label, now = new Date(), filter = {}, extra = {}, blockForHost = false }) {
+  const set = { ...extra, ...(blockForHost ? { blockNights: true } : {}), status: nextStatus, closedReason, closedAt: now, holdExpiresAt: null, updatedAt: now, refundDecision: refund ? "full" : "none" };
   if (booking.needsAttention) {
     set.needsAttention = null;
     set.attentionResolvedAt = now;
@@ -64,10 +89,11 @@ async function closeBooking({ booking, nextStatus, closedReason, refund, by = "s
   // caller always gets the decision, never an error for a half-done close.
   let settled = true;
   try {
-    await inventory.releaseNights(updated._id);
+    if (blockForHost) await keepNightsBlocked(updated, now);
+    else await inventory.releaseNights(updated._id);
   } catch (err) {
     settled = false;
-    console.error("[closure] nights not released yet", String(updated._id), err.message);
+    console.error(blockForHost ? "[closure] host-cancel block not finished yet (nights stay closed)" : "[closure] nights not released yet", String(updated._id), err.message);
   }
   let money = { refund: null, paymentRowId: null };
   if (refund) {
@@ -93,13 +119,14 @@ async function reconcile({ now = new Date(), limit = 25, stopAt = Infinity } = {
   const rows = await Booking.find({ status: { $in: TERMINAL }, refundDecision: { $in: ["full", "none"] }, closeSettledAt: null, closedAt: { $lte: new Date(now.getTime() - 5 * 60_000) } })
     .sort({ closedAt: 1 })
     .limit(limit)
-    .select("_id status paymentStatus payment price closedReason refundDecision")
+    .select("_id status paymentStatus payment price closedReason refundDecision blockNights checkIn checkOut hostId propertyId cancellationPolicy")
     .lean();
   const out = { released: 0, owed: 0, settled: 0 };
   for (const b of rows) {
     if (Date.now() > stopAt) break;
     try {
-      if (await BookingNight.exists({ bookingId: b._id })) {
+      if (b.blockNights) await keepNightsBlocked(b, now); // a host cancellation: the nights stay closed
+      else if (await BookingNight.exists({ bookingId: b._id })) {
         await inventory.releaseNights(b._id);
         out.released += 1;
       }

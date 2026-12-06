@@ -20,7 +20,9 @@ function mockClient() {
   const calls = { ordersCreate: 0, paymentsFetch: 0, paymentsRefund: 0, refundsFetch: 0 };
   // refundStatus: what a new refund reports ("processed" = instant, "pending" = bank still processing)
   // maxAmountPaise: Razorpay's per-payment cap (₹5,00,000 by default on an account); null = no cap
-  const mock = { orders, payments, refunds, fail, calls, refundStatus: "processed", maxAmountPaise: null };
+  // speedProcessed: the speed a new refund reports having been processed at ("normal" like Razorpay's test mode
+  // does even for `optimum`; "instant" = the live UPI / netbanking case)
+  const mock = { orders, payments, refunds, fail, calls, refundStatus: "processed", speedProcessed: "normal", maxAmountPaise: null };
   return {
     key_id: process.env.RAZORPAY_KEY_ID || "rzp_test_mock",
     key_secret: process.env.RAZORPAY_KEY_SECRET || "mock_secret",
@@ -63,7 +65,7 @@ function mockClient() {
         const already = [...refunds.values()].filter((r) => r.payment_id === paymentId && r.status !== "failed").reduce((a, r) => a + r.amount, 0);
         if (already + amount > p.amount) throw Object.assign(new Error("mock: refund exceeds payment"), { statusCode: 400 });
         const id = `rfnd_mock${String(++seq).padStart(6, "0")}`;
-        const refund = { id, entity: "refund", payment_id: paymentId, amount, status: mock.refundStatus, speed_requested: speed, created_at: Math.floor(Date.now() / 1000) };
+        const refund = { id, entity: "refund", payment_id: paymentId, amount, status: mock.refundStatus, speed_requested: speed, speed_processed: mock.speedProcessed, created_at: Math.floor(Date.now() / 1000) };
         refunds.set(id, refund);
         return { ...refund };
       },

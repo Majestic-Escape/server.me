@@ -920,9 +920,11 @@ exports.getActiveBookings = async (req, res) => {
     const actor = await authz.resolveActor(req);
     const scope = authz.isAdmin(actor) ? {} : { hostId: actor.id };
     // Query: checkIn <= endOfDay AND checkOut >= startOfDay
+    // action "user" = a guest's booking: a host's calendar block (and the block a host cancellation leaves) is not a booking
     const bookings = await Booking.find({
       checkIn: { $lte: endOfDay },
       checkOut: { $gte: startOfDay },
+      action: "user",
       ...scope,
     }).populate(populateFor(actor, "host"));
 
@@ -979,7 +981,7 @@ exports.getAllUserBookings = async (req, res) => {
       $or: [{ paymentStatus: { $in: ["paid", "refunded"] } }, { payment: { $ne: null } }],
     })
       .populate(populateFor(actor, "guest"))
-      .populate({ path: "payment", select: "amount status paymentId refundId refundAmount refundedAt refundDue.status refundDue.amountPaise refundDue.processedAt" })
+      .populate({ path: "payment", select: "amount status paymentId paymentMethod refundId refundAmount refundedAt refundDue.status refundDue.amountPaise refundDue.processedAt refundDue.speed" })
       .sort({ createdAt: -1 })
       .lean();
     if (!bookings) {

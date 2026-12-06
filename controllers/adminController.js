@@ -610,6 +610,37 @@ const renameMe = async (req, res) => {
   return selfFail(res, outcome.status, outcome.code, outcome.message, outcome.extra || {});
 };
 
+// POST /admin/refresh-token: sliding admin sessions. The caller has already passed authMiddleware + requireAdmin (a valid,
+// unrevoked, not banned admin token), so this only re-reads that token's claims and signs them again for another 7 days.
+//  - a token younger than a day is left alone (nothing is minted);
+//  - the claims are copied exactly, plus `sessionStart` (the original sign-in time), so the new token works the way the old one did;
+//  - a session can never be extended past ADMIN_SESSION_MAX_DAYS (30; 0 switches renewing off) from its original sign-in:
+//    the last token is shortened to end exactly there, after that the admin signs in again with a code.
+const REFRESH_AFTER_SECONDS = 24 * 60 * 60;
+const refreshToken = async (req, res) => {
+  try {
+    const raw = String(req.headers.authorization || "").split(" ")[1];
+    const claims = jwt.verify(raw, process.env.JWT_SECRET);
+    const maxDays = Number.isFinite(Number(process.env.ADMIN_SESSION_MAX_DAYS)) && process.env.ADMIN_SESSION_MAX_DAYS !== "" ? Number(process.env.ADMIN_SESSION_MAX_DAYS) : 30;
+    const now = Math.floor(Date.now() / 1000);
+    const asIs = { success: true, refreshed: false, expiresAt: new Date(claims.exp * 1000).toISOString() };
+    if (maxDays <= 0 || !Number.isFinite(claims.iat) || now - claims.iat < REFRESH_AFTER_SECONDS) return res.status(200).json(asIs);
+    // a sessionStart from a token we signed is trusted only if it is not in the token's own future
+    const started = Number.isFinite(claims.sessionStart) && claims.sessionStart <= claims.iat ? claims.sessionStart : claims.iat;
+    const end = started + Math.round(maxDays * 24 * 60 * 60);
+    if (now >= end) {
+      return res.status(401).json({ success: false, code: "SESSION_MAX_AGE", message: "This session has reached its maximum length. Please sign in again.", statusCode: 401 });
+    }
+    const { iat, exp, nbf, ...rest } = claims;
+    const lifetime = Math.min(7 * 24 * 60 * 60, end - now);
+    const token = jwt.sign({ ...rest, sessionStart: started }, process.env.JWT_SECRET, { expiresIn: lifetime });
+    return res.status(200).json({ success: true, refreshed: true, token, expiresAt: new Date((now + lifetime) * 1000).toISOString() });
+  } catch (error) {
+    console.error("Error in refreshToken:", error && error.message);
+    return res.status(500).json({ success: false, code: "SERVER_ERROR", message: "An unexpected error occurred", statusCode: 500 });
+  }
+};
+
 module.exports = {
   requestOTP,
   verifyOTP,
@@ -618,4 +649,5 @@ module.exports = {
   getServiceFees,
   getMyProfile,
   renameMe,
+  refreshToken,
 };

@@ -194,6 +194,8 @@ const connectDB = async () => {
     } catch (err) {
       console.error("[startup] index verification failed:", err.message);
     }
+    // The admin logs expire by TTL index; create it (not awaited: nothing waits for a log).
+    require("./services/opsLog").ensureIndexes();
     // SyncGuard: an in-process clock only on long-running hosts that opt in
     // (SYNC_INPROCESS_INTERVAL_MS); never on Vercel (docs/syncguard.md §5).
     require("./services/calendarSync").startTicker();

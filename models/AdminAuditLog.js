@@ -51,6 +51,9 @@ const adminAuditLogSchema = new mongoose.Schema(
 
 adminAuditLogSchema.index({ targetId: 1, createdAt: -1 });
 adminAuditLogSchema.index({ action: 1, createdAt: -1 });
+// the admin audit viewer (services/adminLogs.js): newest first, and by actor
+adminAuditLogSchema.index({ createdAt: -1 });
+adminAuditLogSchema.index({ actorId: 1, createdAt: -1 });
 
 const AdminAuditLog = mongoose.model("AdminAuditLog", adminAuditLogSchema);
 AdminAuditLog.ACTIONS = ACTIONS;

@@ -4,6 +4,7 @@
 // answers no-store (the global default).
 const authz = require("../middleware/authz");
 const emailControl = require("../services/emailControl");
+const adminLogs = require("../services/adminLogs");
 
 function fail(res, status, code, message) {
   return res.status(status).json({ success: false, code, message, statusCode: status });
@@ -12,6 +13,36 @@ function serverError(res, err, what) {
   console.error(`[admin-ops] ${what} failed`, err && (err.code || err.name || err.message));
   return fail(res, 500, "SERVER_ERROR", "Something went wrong. Please try again.");
 }
+
+// --- log viewers (services/adminLogs.js) -------------------------------------
+// A refused filter is a 400 the screen can show; anything else is a 500 with no detail.
+function logError(res, err, what) {
+  if (err && err.code === "INVALID_FILTER") return fail(res, 400, "INVALID_FILTER", err.message);
+  return serverError(res, err, what);
+}
+const viewer = (name, fn) => async (req, res) => {
+  try {
+    return res.json(await fn(req.query));
+  } catch (err) {
+    return logError(res, err, `${name} log`);
+  }
+};
+exports.logsSummary = viewer("summary", () => adminLogs.summary());
+exports.logsRequests = viewer("requests", adminLogs.requests);
+exports.logsWebhooks = viewer("webhooks", adminLogs.webhooks);
+exports.logsEmails = viewer("emails", adminLogs.emails);
+exports.logsAudit = viewer("audit", adminLogs.audit);
+
+// GET /admin/logs/webhooks/:id: the allow-listed summary of one delivery
+exports.logsWebhook = async (req, res) => {
+  try {
+    const row = await adminLogs.webhook(req.params.id);
+    if (!row) return fail(res, 404, "NOT_FOUND", "Not found");
+    return res.json({ success: true, data: row });
+  } catch (err) {
+    return logError(res, err, "webhook log detail");
+  }
+};
 
 // GET /admin/email-control
 exports.getEmailControl = async (req, res) => {

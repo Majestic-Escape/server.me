@@ -137,6 +137,8 @@ function cfg() {
   return v;
 }
 const requestLogEnabled = () => cfg().on;
+/** For the admin screen: is the request log on, and what share of successful reads it keeps. */
+const requestLogSettings = () => ({ enabled: cfg().on, sample: cfg().sample });
 
 /** The /64 of an IPv6 address, an IPv4-mapped one unwrapped; IPv4 as is. */
 function maskIp(ip) {
@@ -254,6 +256,43 @@ function logRequest(info) {
   }
 }
 
+// --- indexes -----------------------------------------------------------------
+// The TTL index on `at` is what keeps each log from filling the database, and
+// the API starts with autoIndex off, so it is created here on boot. These are
+// new, small collections (and adminauditlogs is tiny), so unlike the booking
+// indexes this is safe on a live database. A lifetime changed through
+// REQUEST_LOG_TTL_DAYS / EMAIL_LOG_TTL_DAYS / WEBHOOK_LOG_TTL_DAYS conflicts with the
+// existing index and is applied to it in place (collMod). Never throws:
+// returns the failures (empty = all good).
+async function ensureIndexes() {
+  const { ttlSeconds } = require("../config/logging");
+  const targets = [
+    [require("../models/EmailLog"), ttlSeconds.emails],
+    [require("../models/ApiRequestLog"), ttlSeconds.requests],
+    [require("../models/WebhookLog"), ttlSeconds.webhooks],
+    [require("../models/AdminAuditLog"), null], // the audit trail never expires; this adds the indexes its viewer sorts and filters by
+  ];
+  const failures = [];
+  for (const [Model, seconds] of targets) {
+    const name = Model.collection.collectionName;
+    try {
+      try {
+        await Model.createIndexes();
+      } catch (err) {
+        if (seconds && err && (err.code === 85 || err.code === 86)) {
+          await mongoose.connection.db.command({ collMod: name, index: { name: "ttl", expireAfterSeconds: seconds } });
+        } else {
+          throw err;
+        }
+      }
+    } catch (err) {
+      failures.push(`${name}: ${err && (err.message || err.code || err.name)}`);
+    }
+  }
+  if (failures.length) console.error("[startup] log indexes not created (the logs would never expire):", failures.join("; "));
+  return failures;
+}
+
 function __resetConfig() {
   cfgCache = null;
 }
@@ -279,6 +318,8 @@ module.exports = {
   logEmail,
   logRequest,
   requestLogEnabled,
+  requestLogSettings,
+  ensureIndexes,
   maskIp,
   normalizePath,
   __resetConfig,

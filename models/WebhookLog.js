@@ -35,4 +35,20 @@ const webhookLogSchema = new mongoose.Schema(
 
 webhookLogSchema.index({ at: 1 }, { name: "ttl", expireAfterSeconds: ttlSeconds.webhooks });
 
-module.exports = mongoose.model("WebhookLog", webhookLogSchema);
+const WebhookLog = mongoose.model("WebhookLog", webhookLogSchema);
+WebhookLog.OUTCOMES = [
+  "processed",
+  "duplicate",
+  "late_capture",
+  "needs_attention",
+  "refused",
+  "ignored_unknown_order",
+  "ignored_event",
+  "no_match",
+  "missing_id",
+  "noted",
+  "error",
+  "rejected_signature",
+  "rejected_json",
+];
+module.exports = WebhookLog;

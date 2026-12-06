@@ -71,6 +71,24 @@ test("codes paused: login answers 503 EMAIL_PAUSED and saves no code, sends noth
   assert.ok((await rateLimits().countDocuments()) > 0);
 });
 
+test("codes paused: the refused attempt is visible in the email log as blocked, so the owner can see who could not sign in", async () => {
+  const EmailLog = require("../../models/EmailLog");
+  await EmailLog.deleteMany({});
+  await setSwitch({ enabled: false, keepSignInCodes: false });
+  const u = await h.makeUser({ email: "paused-seen@gmail.com", isVerified: true });
+  assert.equal((await login(u.email)).status, 503);
+  assert.equal((await register("paused-seen-new@gmail.com")).status, 503);
+  await require("../../services/opsLog").flush();
+  const rows = await EmailLog.find().sort({ at: 1, _id: 1 }).lean();
+  assert.deepEqual(rows.map((r) => [r.to, r.kind, r.status, r.reason]), [["paused-seen@gmail.com", "code", "blocked", "codes_off"], ["paused-seen-new@gmail.com", "code", "blocked", "codes_off"]]);
+  // an admin is never refused, so nothing is logged as blocked for one
+  await EmailLog.deleteMany({});
+  const roleAdmin = await h.makeUser({ email: "paused-seen-admin@gmail.com", role: "admin", isVerified: true });
+  assert.equal((await login(roleAdmin.email, { admin: true })).status, 200);
+  await require("../../services/opsLog").flush();
+  assert.deepEqual((await EmailLog.find().lean()).map((r) => r.status), ["sent"]);
+});
+
 test("codes paused: registration (new and unverified accounts) answers 503 and creates and sends nothing", async () => {
   await setSwitch({ enabled: false, keepSignInCodes: false });
   const fresh = await register("paused-new@gmail.com");
@@ -111,6 +129,29 @@ test("codes paused: a reserved test address still follows the ordinary skip (dev
   const r = await login(u.email);
   assert.equal(r.status, 200, JSON.stringify(r.body));
   assert.equal(calls.length, 0, "a test address is never mailed");
+});
+
+test("if the owner pauses codes in the instant between the check and the send, the answer is still 503 EMAIL_PAUSED, not a 500", async () => {
+  const control = require("../../services/emailControl");
+  await setSwitch({ enabled: false, keepSignInCodes: false });
+  const real = control.decide;
+  let n = 0;
+  control.decide = (state, kind) => (++n === 1 ? { allowed: true } : real(state, kind)); // the endpoint's check passes, the sender's does not
+  try {
+    const u = await h.makeUser({ email: "paused-race@gmail.com", isVerified: true });
+    const r = await login(u.email);
+    assert.equal(r.status, 503, JSON.stringify(r.body));
+    assert.equal(r.body.code, "EMAIL_PAUSED");
+    assert.equal(r.body.requestType, "LOGIN_OTP_REQUEST");
+    n = 0;
+    const reg = await register("paused-race-new@gmail.com");
+    assert.equal(reg.status, 503, JSON.stringify(reg.body));
+    assert.equal(reg.body.code, "EMAIL_PAUSED");
+    assert.equal(reg.body.requestType, "REGISTRATION_OTP_REQUEST");
+  } finally {
+    control.decide = real;
+  }
+  assert.equal(calls.length, 0);
 });
 
 test("the sender is the safety net: any other caller of a guest or host code gets EmailPausedError", async () => {

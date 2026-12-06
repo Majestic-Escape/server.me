@@ -111,10 +111,14 @@ async function deliver({ to, kind, templateId = null, subject = null, attachment
 // host sign-in codes, a request must cost and leave nothing behind. null = go
 // ahead; otherwise the 503 body to answer with. Admin codes are never paused,
 // and a reserved test address is skipped later exactly as before.
+const SIGN_IN_PAUSED = Object.freeze({ success: false, code: "EMAIL_PAUSED", message: "Sign-in codes can't be sent right now. Please try again later.", statusCode: 503 });
 async function signInRefusal(email, { admin = false } = {}) {
   if (admin || isUndeliverable(email)) return null;
-  if (emailControl.decide(await emailControl.getState(), "code").allowed) return null;
-  return { success: false, code: "EMAIL_PAUSED", message: "Sign-in codes can't be sent right now. Please try again later.", statusCode: 503 };
+  const verdict = emailControl.decide(await emailControl.getState(), "code");
+  if (verdict.allowed) return null;
+  // the refusal happens before deliver() is reached, so it is logged here: the email log shows who could not sign in
+  opsLog.logEmail({ to: email, kind: "code", status: "blocked", reason: verdict.reason });
+  return { ...SIGN_IN_PAUSED };
 }
 
 async function sendEmail(recipientEmail, templateId, params, attachments = []) {
@@ -241,6 +245,7 @@ module.exports = {
   skipUndeliverable,
   deliver,
   signInRefusal,
+  SIGN_IN_PAUSED,
   EmailPausedError,
   DEFAULT_SENDER,
   sendEmail,

@@ -5,7 +5,7 @@ const { generateOTP, sendOTP } = require("../utils/otpUtils");
 const { testLoginCodeFor } = require("../utils/testLoginCode");
 const { sendWelcomeMail } = require("../utils/sendWelcomeMail");
 const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
-const { signInRefusal } = require("../utils/sendEmail");
+const { signInRefusal, SIGN_IN_PAUSED } = require("../utils/sendEmail");
 const jwt = require("jsonwebtoken");
 
 const capitalize = (str) =>
@@ -74,6 +74,7 @@ const requestOTP = async (req, res) => {
           await sendOTP(email, otp, existingUser.firstName);
         } catch (error) {
           console.error("Error sending OTP:", error);
+          if (error && error.code === "EMAIL_PAUSED") return res.status(503).json({ requestType: "REGISTRATION_OTP_REQUEST", ...SIGN_IN_PAUSED });
           return res.status(500).json({
             requestType: "REGISTRATION_OTP_REQUEST",
             success: false,
@@ -148,6 +149,7 @@ const requestOTP = async (req, res) => {
           await sendOTP(email, otp, name);
         } catch (error) {
           console.error("Error sending OTP:", error);
+          if (error && error.code === "EMAIL_PAUSED") return res.status(503).json({ requestType: "REGISTRATION_OTP_REQUEST", ...SIGN_IN_PAUSED });
           return res.status(500).json({
             requestType: "REGISTRATION_OTP_REQUEST",
             success: false,

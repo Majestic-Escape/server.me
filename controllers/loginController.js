@@ -3,7 +3,7 @@ const User = require("../models/User");
 const { generateOTP, sendOTP } = require("../utils/loginOtpUtils");
 const { testLoginCodeFor } = require("../utils/testLoginCode");
 const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
-const { signInRefusal } = require("../utils/sendEmail");
+const { signInRefusal, SIGN_IN_PAUSED } = require("../utils/sendEmail");
 
 const jwt = require("jsonwebtoken");
 
@@ -103,6 +103,8 @@ const requestOTP = async (req, res) => {
     });
   } catch (error) {
     console.error("Error in requestOTP:", error);
+    // the switch was flipped between the check above and the send: the same answer as the check gives
+    if (error && error.code === "EMAIL_PAUSED") return res.status(503).json({ requestType: "LOGIN_OTP_REQUEST", ...SIGN_IN_PAUSED });
 
     return res.status(500).json({
       requestType: "LOGIN_OTP_REQUEST",

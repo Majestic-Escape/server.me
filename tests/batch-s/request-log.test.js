@@ -65,6 +65,10 @@ test("normalizePath: ids, tokens and addresses become placeholders, the query st
   assert.equal(normalizePath("/api/v1/verify/aGVsbG8gd29ybGQgdGhpcyBpcyBhIHRva2Vu"), "/api/v1/verify/:token");
   assert.equal(normalizePath("/api/v1/user/someone@example.com"), "/api/v1/user/:email");
   assert.equal(normalizePath("/api/v1/orders/987654321"), "/api/v1/orders/:n");
+  const jwtLike = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiI2NGIwMDAwMDAwMDAwMDAwMDAwMDAwMDMifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+  assert.equal(normalizePath(`/api/v1/verify/${jwtLike}`), "/api/v1/verify/:long", "a JWT in a mistyped URL is never stored");
+  assert.equal(normalizePath(`/api/v1/x/${"abcdefghij".repeat(4)}`), "/api/v1/x/:long", "a long all-letter token too");
+  assert.equal(normalizePath("/api/v1/places/goa-north-beach-villas"), "/api/v1/places/goa-north-beach-villas", "an ordinary slug stays readable");
   assert.equal(normalizePath("/wp-login.php\r\nInjected: 1"), "/wp-login.php Injected: 1");
   assert.ok(normalizePath(`/${"a/".repeat(200)}`).length <= 120);
 });

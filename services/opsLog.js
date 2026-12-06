@@ -164,6 +164,7 @@ function normalizePath(url) {
         if (seg.includes("@")) return ":email";
         if (/^\d{4,}$/.test(seg)) return ":n";
         if (/^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_-]{20,}$/.test(seg)) return ":token";
+        if (seg.length > 32) return ":long"; // a JWT (it has dots), a long token, anything that is not a short word
         return seg;
       })
       .join("/"),

@@ -125,6 +125,18 @@ test("requests: newest first with the shared paging block; filters narrow it; so
   assert.equal((await get("/requests?limit=1000")).body.limit, 100, "the page size is clamped");
 });
 
+test("a page size of 0, a negative one or text never means 'every row': the viewer falls back to 20", async () => {
+  for (const limit of ["0", "-3", "abc", ""]) {
+    const r = await get(`/requests?limit=${limit}`);
+    assert.equal(r.status, 200, limit);
+    assert.equal(r.body.limit, 20, `limit=${limit}`);
+    assert.equal(r.body.data.length, 20, `limit=${limit}`);
+  }
+  const second = await get("/requests?limit=0&page=2");
+  assert.equal(second.body.data.length, 7, "the second page of 20 starts at row 21");
+  assert.equal((await get("/audit?limit=0")).body.limit, 20, "the audit trail never expires: it must not be dumped whole either");
+});
+
 test("requests: a date range limits by time and a bad value is a 400, not an unfiltered list", async () => {
   const from = new Date(Date.now() - 10 * MIN).toISOString();
   assert.equal((await get(`/requests?from=${encodeURIComponent(from)}`)).body.total, 6);

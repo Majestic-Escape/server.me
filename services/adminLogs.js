@@ -152,11 +152,15 @@ function auditFilter(q) {
 // --- listing -----------------------------------------------------------------
 async function runList(Model, query, { filter, sortable, projection, shape }) {
   const page = parseListQuery(query, { sortable, defaultSort: "-at", maxLimit: 100, defaultLimit: 20 });
+  // In the shared contract ?limit=0 means "every row" (the analytics charts use it). A log viewer never returns everything
+  // (the audit trail never expires, the others hold tens of thousands of rows): 0, a negative or a non-number is a page of 20.
+  const limit = page.limit > 0 ? page.limit : 20;
+  const skip = (page.page - 1) * limit;
   const [total, rows] = await Promise.all([
     Model.countDocuments(filter),
-    Model.find(filter, projection).sort(page.sort).skip(page.skip).limit(page.limit).lean(),
+    Model.find(filter, projection).sort(page.sort).skip(skip).limit(limit).lean(),
   ]);
-  return { success: true, data: shape ? await shape(rows) : rows, ...listMeta({ page: page.page, limit: page.limit, total, sortKey: page.sortKey }) };
+  return { success: true, data: shape ? await shape(rows) : rows, ...listMeta({ page: page.page, limit, total, sortKey: page.sortKey }) };
 }
 
 const requests = (query) => runList(ApiRequestLog, query, { filter: requestFilter(query), sortable: { at: "at", status: "status", ms: "ms", route: "route", method: "method" } });

@@ -86,6 +86,14 @@ const bookingSchema = new mongoose.Schema({
   // hold_cancelled | hold_expired (a payment landed after the checkout hold
   // lapsed). The money side lives on the payment (Payment.refundDue).
   closedReason: { type: String, default: undefined },
+  // Why the host cancelled a confirmed stay (HOST_CANCEL_REASONS, shown to the guest).
+  hostCancelReason: { type: String, default: undefined },
+  // On a host calendar block: the guest booking whose host cancellation made it.
+  // Such a block keeps the nights closed and only an admin can reopen them (Airbnb's rule).
+  blockFor: { type: mongoose.Schema.Types.ObjectId, ref: "Booking", default: undefined },
+  // On a host-cancelled guest booking: its nights go to a block, never back on sale
+  // (services/bookingClosure.js keepNightsBlocked, finished by reconcile()).
+  blockNights: { type: Boolean, default: undefined },
   closedAt: { type: Date, default: undefined },
   // every step after the closing write (refund recorded, nights released) is done (services/bookingClosure.js reconcile)
   closeSettledAt: { type: Date, default: undefined },

@@ -583,7 +583,8 @@ const eventTime = (payload) => (Number(payload && payload.created_at) > 0 ? new 
 // Process one verified webhook. Returns { outcome, error? } for the webhook log.
 // The event name only is logged unconditionally: the full body carries the
 // customer's email, phone and card and the host's bank details (the admin log
-// keeps an allow-listed summary; dev and staging, with fake data, still log it all).
+// keeps the payload with those details masked, services/logCapture.js scrubWebhook;
+// dev and staging, with fake data, still log it all to the console).
 async function processWebhookEvent(payload) {
   try {
     console.log("Entered processing", payload && payload.event);

@@ -1,9 +1,16 @@
-// Incoming-webhook log rows (docs/admin-logs.md). A Razorpay entity carries the
-// customer's email, phone, UPI id and card and, for payouts, the host's bank
-// account and contact: so the summary is built from an ALLOW-LIST of scalar
-// fields per entity type, never by copying the body and removing what is known
-// to be sensitive. An unverified delivery is logged without reading its body.
+// Incoming-webhook log rows (docs/admin-logs.md). A row says how the delivery
+// arrived (address, country, headers, size), what the provider sent and what the
+// platform did with it.
+//  - A delivery that verified keeps its whole payload, with the payer's and the host's
+//    contact details masked and never a card number, CVV or full bank account number
+//    (services/logCapture.js scrubWebhook), plus a small allow-listed summary that fills the
+//    searchable columns (event, order, payment, payout, amount).
+//  - A delivery that did not verify is never read as an event (the columns stay empty), but
+//    what it sent is kept for the admin to look at, masked the same way, or as a cleaned
+//    preview when it is not JSON: a rotated secret that rejects every real delivery must be diagnosable.
 const opsLog = require("./opsLog");
+const cap = require("./logCapture");
+const requestContext = require("./requestContext");
 const { num } = require("../config/logging");
 
 const FIELDS = {
@@ -52,14 +59,35 @@ function extract(payload) {
   };
 }
 
+/** What an unverified body sent, for the admin to look at: its JSON masked like a payload, or a short cleaned preview. */
+function unverifiedContent(raw) {
+  const text = raw.toString("utf8", 0, 200000);
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed === "object") return { payload: cap.scrubWebhook(parsed) };
+  } catch {
+    /* not JSON: a preview below */
+  }
+  return { bodyPreview: cap.scrubString(text.slice(0, 600), 500) };
+}
+
 /** Called at the top of the handler: remembers when it started and what is known before the body is read. */
 function begin(req) {
+  const ctx = requestContext.current();
+  const country = opsLog.clean(req.headers["cf-ipcountry"], 2);
   return {
     at: new Date(),
     started: Date.now(),
     eventId: opsLog.clean(req.headers["x-razorpay-event-id"], 80),
     bodyBytes: Buffer.isBuffer(req.body) ? req.body.length : undefined,
+    raw: Buffer.isBuffer(req.body) ? req.body : undefined,
     ip: req.ip,
+    ua: req.headers["user-agent"],
+    host: req.headers.host,
+    headers: cap.headersOf(req),
+    country: country && /^[A-Za-z0-9]{2}$/.test(country) ? country.toUpperCase() : undefined,
+    ray: req.headers["cf-ray"],
+    rid: ctx && ctx.rid,
   };
 }
 
@@ -69,6 +97,9 @@ function record(rec, { httpStatus, outcome, signature, payload, error }) {
     const verified = signature === "valid";
     // Anyone can POST to this public URL: forged deliveries have a daily budget, real ones none.
     if (!verified && !opsLog.takeDaily("webhook-rejected", num("WEBHOOK_LOG_REJECTED_DAILY_MAX", 300))) return;
+    let sent = {};
+    if (verified && payload && typeof payload === "object") sent = { ...extract(payload), payload: cap.scrubWebhook(payload) };
+    else if (rec.raw && rec.raw.length) sent = unverifiedContent(rec.raw); // a bad signature, or a good one on a body that is not JSON
     opsLog.writeNow(require("../models/WebhookLog"), {
       at: rec.at,
       provider: "razorpay",
@@ -79,8 +110,14 @@ function record(rec, { httpStatus, outcome, signature, payload, error }) {
       ms: Date.now() - rec.started,
       bodyBytes: rec.bodyBytes,
       ip: opsLog.maskIp(rec.ip),
+      ua: opsLog.clean(rec.ua, 300),
+      host: opsLog.clean(rec.host, 100),
+      headers: rec.headers,
+      country: rec.country,
+      ray: opsLog.clean(rec.ray, 40),
+      rid: opsLog.clean(rec.rid, 32),
       error: opsLog.clean(error, 300),
-      ...(verified && payload && typeof payload === "object" ? extract(payload) : {}),
+      ...sent,
     });
   } catch (err) {
     console.error("[webhook-log] could not build a row", err && (err.code || err.name || err.message));

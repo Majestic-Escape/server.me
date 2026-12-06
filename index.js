@@ -136,6 +136,7 @@ app.use(piiResponseFilter);
 
 // Global error handler middleware
 app.use((error, req, res, next) => {
+  res.locals.logError = error; // for the request log (middleware/requestLog.js): what threw
   if (error instanceof SyntaxError && error.status === 413) {
     return res.status(413).json({
       status: "error",

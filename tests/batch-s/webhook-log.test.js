@@ -1,8 +1,10 @@
 // Incoming Razorpay webhooks (POST /paymentforpayout/payout/update): one log
-// row per delivery with the signature result, the outcome and an allow-listed
-// summary: never a customer's email, phone, UPI id, card or bank details. A
-// failing log write never changes the answer Razorpay gets. Node's test runner
-// + in-memory replica set.
+// row per delivery with the signature result, the outcome, how it arrived (headers,
+// address, size) and the whole payload as Razorpay sent it, with the payer's and the
+// host's contact details MASKED and never a card number, CVV or full bank account
+// number (services/logCapture.js scrubWebhook). A delivery that did not verify keeps what
+// it sent (masked) but is never read as an event. A failing log write never changes the
+// answer Razorpay gets. Node's test runner + in-memory replica set.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const crypto = require("crypto");
@@ -29,10 +31,11 @@ async function post(body, { signature, headers = {}, rawBody } = {}) {
   return { status: res.status, text: await res.text(), bytes: Buffer.byteLength(raw) };
 }
 
-// the personal and bank details a real Razorpay entity carries, which must never reach the log
-const PII = { email: "guest.pii@example.com", contact: "+919876543210", vpa: "guest@okhdfcbank", card: { last4: "4242", name: "Asha Kulkarni" }, notes: { who: "Asha Kulkarni" } };
+// the personal and bank details a real Razorpay entity carries, which must reach the log masked or not at all
+const PII = { email: "guest.pii@example.com", contact: "+919876543210", vpa: "guest@okhdfcbank", card: { last4: "4242", network: "Visa", name: "Asha Kulkarni", number: "4111111111111111", cvv: "123" }, notes: { who: "Asha Kulkarni" } };
 const BANK = { fund_account: { contact: { name: "Hana Host", email: "host.pii@example.com", contact: "9812345602" }, bank_account: { name: "Hana Host", ifsc: "HDFC0001234", account_number: "50100234567890" } } };
-const SECRETS = ["guest.pii@example.com", "919876543210", "okhdfcbank", "4242", "Asha Kulkarni", "host.pii@example.com", "9812345602", "HDFC0001234", "50100234567890", "Hana Host"];
+// what must never be stored as it was received: the raw contact details, a full card or bank account number
+const SECRETS = ["guest.pii@example.com", "9876543210", "guest@okhdfcbank", "4111111111111111", "host.pii@example.com", "9812345602", "50100234567890"];
 const leaks = (value) => SECRETS.filter((s) => JSON.stringify(value).includes(s));
 
 async function freshBooking() {
@@ -66,7 +69,7 @@ test.beforeEach(async () => {
   delete process.env.WEBHOOK_LOG_REJECTED_DAILY_MAX;
 });
 
-test("a payment for an order this system never created: answered 200, logged as ignored, personal details not stored", async () => {
+test("a payment for an order this system never created: answered 200, logged as ignored, with the payload masked and how it arrived", async () => {
   const body = { event: "payment.captured", payload: { payment: { entity: { id: "pay_other1", order_id: "order_notours1", amount: 150000, currency: "INR", status: "captured", method: "upi", ...PII } } } };
   const r = await post(body, { headers: { "x-razorpay-event-id": "evt_abc123" } });
   assert.equal(r.status, 200);
@@ -84,7 +87,31 @@ test("a payment for an order this system never created: answered 200, logged as 
   assert.equal(row.bodyBytes, r.bytes);
   assert.ok(row.ms >= 0 && row.at instanceof Date);
   assert.deepEqual(row.summary.payment, { id: "pay_other1", order_id: "order_notours1", amount: 150000, currency: "INR", status: "captured", method: "upi" });
-  assert.deepEqual(leaks(row), [], "no personal detail in the row");
+  assert.deepEqual(leaks(row), [], "no raw contact detail, card or bank number in the row");
+  const entity = row.payload.payload.payment.entity;
+  assert.equal(entity.email, "gu***@example.com");
+  assert.equal(entity.contact, "********3210");
+  assert.equal(entity.vpa, "gu***@okhdfcbank");
+  assert.deepEqual(entity.card, { last4: "4242", network: "Visa", name: "[hidden]", number: "[hidden]", cvv: "[hidden]" });
+  assert.equal(entity.notes.who, "Asha Kulkarni", "what the platform put in the notes is kept");
+  assert.equal(row.payload.event, "payment.captured");
+  assert.match(row.headers["content-type"], /application\/json/);
+  assert.equal(row.headers["x-razorpay-signature"], undefined, "the signature header is never stored");
+  assert.ok(row.ua && row.ua.length <= 300);
+  assert.equal(row.host.split(":")[0].length > 0, true);
+});
+
+test("a delivery carries the id of its request, so the API request log row can be found", async () => {
+  Object.assign(process.env, { REQUEST_LOG: "on", REQUEST_LOG_SAMPLE: "1" });
+  opsLog().__resetConfig();
+  try {
+    await post({ event: "payment.captured", payload: { payment: { entity: { id: "pay_rid", order_id: "order_rid", amount: 1, currency: "INR" } } } });
+    const [row] = await rows();
+    assert.match(row.rid, /^[0-9a-f]{16}$/);
+  } finally {
+    process.env.REQUEST_LOG = "off";
+    opsLog().__resetConfig();
+  }
 });
 
 test("a real payment: processed once, then the same delivery again is logged as a duplicate", async () => {
@@ -109,10 +136,15 @@ test("payout events keep the payout id and amount, never the host's bank or cont
   assert.equal(all[0].payoutId, "pout_wlog1");
   assert.equal(all[0].amount, 880000);
   assert.equal(all[0].summary.payout.utr, "UTR123456");
+  const fa = all[0].payload.payload.payout.entity.fund_account;
+  assert.equal(fa.bank_account.account_number, "**********7890", "only the last four digits of the account");
+  assert.equal(fa.bank_account.ifsc, "HDFC0001234");
+  assert.equal(fa.contact.email, "ho***@example.com");
+  assert.equal(fa.contact.contact, "******5602");
   assert.deepEqual(leaks(all), []);
 });
 
-test("rejected deliveries are logged without their body: bad signature, no signature, bad JSON", async () => {
+test("rejected deliveries keep what was sent (masked) but are never read as events: bad signature, no signature, bad JSON", async () => {
   const body = { event: "payment.captured", payload: { payment: { entity: { id: "pay_forged", order_id: "order_x", ...PII } } } };
   const bad = await post(body, { signature: "0".repeat(64) });
   const none = await post(body, { signature: null });
@@ -125,9 +157,24 @@ test("rejected deliveries are logged without their body: bad signature, no signa
   for (const r of all) {
     assert.equal(r.summary, undefined);
     assert.equal(r.paymentId, undefined);
-    assert.equal(r.event, undefined, "an unverified body is not read into the log");
+    assert.equal(r.event, undefined, "an unverified body is not read into the event columns");
   }
+  for (const r of all.slice(0, 2)) {
+    assert.equal(r.payload.payload.payment.entity.id, "pay_forged", "what the sender claimed, for the admin to look at");
+    assert.equal(r.payload.payload.payment.entity.email, "gu***@example.com", "masked like any other payload");
+  }
+  assert.equal(all[2].payload, undefined);
+  assert.equal(all[2].bodyPreview, "this is not json");
   assert.deepEqual(leaks(all), []);
+});
+
+test("a rejected delivery that is not JSON keeps a short, cleaned preview and nothing that looks like a secret", async () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiI2NGIwMDAwMDAwMDAwMDAwMDAwMDAwMDMifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+  await post(null, { rawBody: "x".repeat(5000) + "\r\nInjected: header" });
+  await post(null, { rawBody: jwt });
+  const [long, token] = await rows();
+  assert.ok(long.bodyPreview.length <= 501 && !/[\r\n]/.test(long.bodyPreview));
+  assert.equal(token.bodyPreview, "[token]");
 });
 
 test("forged deliveries have a daily budget; real ones never do", async () => {

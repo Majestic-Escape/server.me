@@ -1,8 +1,14 @@
 // controllers/hostProfileController.js
 const User = require('../models/User');
 const { nameProblem, CONTACT_INFO_NOT_ALLOWED } = require('../utils/publicTextPolicy');
-const generateOTP = require('../utils/sendOtpUtils'); // Utility function to generate OTP
+const { generateOtp, sendGuestLoginOtpEmail } = require('../utils/sendOtpUtils');
+const { signInRefusal, SIGN_IN_PAUSED } = require('../utils/sendEmail');
 
+// POST /host/host-profile/send-otp (signed-in user, used by the mobile app's "Become a host" flow).
+// It used to import the OTP helper as if the module itself were the function (a TypeError, so every call
+// answered 500) and never mailed the code. Now: a crypto code, mailed to the account's own address through
+// the one mail sender (platform email switch, timeout, email log); while sign-in codes are paused it answers
+// 503 EMAIL_PAUSED before saving anything, like the sign-in endpoints.
 exports.sendOtp = async (req, res) => {
   try {
     const userId = req.user.id; // Assuming user ID is available in req.user
@@ -16,7 +22,10 @@ exports.sendOtp = async (req, res) => {
       return res.status(403).json({ message: 'Too many OTP attempts. Please try again later.' });
     }
 
-    const otp = generateOTP();
+    const paused = await signInRefusal(user.email);
+    if (paused) return res.status(503).json(paused);
+
+    const otp = generateOtp();
     user.otp = {
       value: otp,
       expiry: Date.now() + 10 * 60 * 1000 // OTP valid for 10 minutes
@@ -25,9 +34,10 @@ exports.sendOtp = async (req, res) => {
 
     await user.save();
 
-    // Send OTP to user via email/SMS (not implemented here)
+    await sendGuestLoginOtpEmail(user.email, user.firstName || 'there', otp);
     return res.status(200).json({ message: 'OTP sent successfully.' });
   } catch (error) {
+    if (error && error.code === 'EMAIL_PAUSED') return res.status(503).json({ ...SIGN_IN_PAUSED });
     console.error(error);
     res.status(500).json({ message: 'Internal server error.' });
   }

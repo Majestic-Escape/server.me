@@ -9,6 +9,7 @@ const {
   getServiceFees,
   getMyProfile,
   renameMe,
+  refreshToken,
 } = require("../controllers/adminController");
 const authMiddleware = require("../middleware/authMiddleware");
 const { requireAdmin } = require("../middleware/authz");
@@ -30,6 +31,9 @@ router.get("/service", ...admin, getServiceFees);
 // never read or rename another through these.
 router.get("/me", ...admin, getMyProfile);
 router.patch("/me/name", ...admin, renameMe);
+
+// Sliding sessions: a valid admin token a day old or more is swapped for a fresh one (never past 30 days from the sign-in).
+router.post("/refresh-token", ...admin, refreshToken);
 
 // router.get("/", getAllAdmins);
 // router.post("/", createAdmin);

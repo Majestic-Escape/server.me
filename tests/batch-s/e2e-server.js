@@ -194,6 +194,20 @@ async function main() {
       const json = body ? JSON.parse(body) : {};
       // tokens are re-minted per request so long-running browser sessions never hit the 1 h expiry
       if (req.url === "/seed") return res.end(JSON.stringify({ ...seed, guestToken: h.userToken(GUEST), hostToken: h.userToken(HOST), guestBToken: h.userToken(GUEST_B), hostBToken: h.userToken(HOST_B), adminToken: h.adminToken(ADMIN) }));
+      // GET /aged-admin-token?days=2&lifeDays=7&sessionDays=40 → an admin token signed `days` ago with a `lifeDays`
+      // life (and, with sessionDays, a session that began that many days ago), for the session-renewal browser test
+      // (the other helper tokens live 1 h, so they are never old enough to renew).
+      if (req.url.startsWith("/aged-admin-token")) {
+        const q = new URL(req.url, "http://x").searchParams;
+        const days = Number(q.get("days") ?? 2);
+        const lifeDays = Number(q.get("lifeDays") ?? 7);
+        const sessionDays = q.has("sessionDays") ? Number(q.get("sessionDays")) : null;
+        if (![days, lifeDays, sessionDays ?? 0].every(Number.isFinite)) { res.statusCode = 400; return res.end(JSON.stringify({ error: "days, lifeDays and sessionDays must be numbers" })); }
+        const now = Math.floor(Date.now() / 1000);
+        const claims = { userId: String(ADMIN._id), firstName: ADMIN.firstName, iat: now - Math.round(days * 86400) };
+        if (sessionDays !== null) claims.sessionStart = now - Math.round(sessionDays * 86400);
+        return res.end(JSON.stringify({ token: require("jsonwebtoken").sign(claims, process.env.JWT_SECRET, { expiresIn: Math.round(lifeDays * 86400) }) }));
+      }
       // GET /mock-object?key=<bucket key> → the bytes an upload stored in the
       // in-memory Spaces fake (headers as the real bucket sends them), 404 when
       // absent — a browser suite routes *.digitaloceanspaces.com here so photos

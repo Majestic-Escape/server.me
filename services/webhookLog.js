@@ -64,7 +64,8 @@ function unverifiedContent(raw) {
   const text = raw.toString("utf8", 0, 200000);
   try {
     const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === "object") return { payload: cap.scrubWebhook(parsed) };
+    // anyone can post here: what a forged delivery sent is kept very small (a verified payload may use 9000 characters, this 1000)
+    if (parsed && typeof parsed === "object") return { payload: cap.cappedJson(cap.scrubWebhook(parsed), 1000) };
   } catch {
     /* not JSON: a preview below */
   }
@@ -96,7 +97,7 @@ function record(rec, { httpStatus, outcome, signature, payload, error }) {
   try {
     const verified = signature === "valid";
     // Anyone can POST to this public URL: forged deliveries have a daily budget, real ones none.
-    if (!verified && !opsLog.takeDaily("webhook-rejected", num("WEBHOOK_LOG_REJECTED_DAILY_MAX", 300))) return;
+    if (!verified && !opsLog.takeDaily("webhook-rejected", num("WEBHOOK_LOG_REJECTED_DAILY_MAX", 100))) return;
     let sent = {};
     if (verified && payload && typeof payload === "object") sent = { ...extract(payload), payload: cap.scrubWebhook(payload) };
     else if (rec.raw && rec.raw.length) sent = unverifiedContent(rec.raw); // a bad signature, or a good one on a body that is not JSON

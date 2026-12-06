@@ -231,3 +231,13 @@ test("a failing log write never changes the answer", async () => {
     coll.insertOne = real;
   }
 });
+
+test("what a forged delivery sent is kept small, so a flood of forged posts cannot fill the free database", async () => {
+  const notes = Object.fromEntries(Array.from({ length: 10 }, (_, i) => [`k${i}`, `value ${i} ` + "v".repeat(240)]));
+  await post({ event: "payment.captured", payload: { payment: { entity: { id: "pay_forged_big", notes } } } }, { signature: "0".repeat(64) });
+  const [row] = await rows();
+  assert.ok(Buffer.byteLength(JSON.stringify(row)) < 2200, `the row is ${Buffer.byteLength(JSON.stringify(row))} bytes`);
+  assert.equal(row.payload._truncated, true, "a long body becomes a note and a preview");
+  assert.ok(row.payload.size > 1000 && row.payload.preview.length <= 300);
+  assert.ok(!JSON.stringify(row).includes("guest.pii@example.com"));
+});

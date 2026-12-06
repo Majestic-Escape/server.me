@@ -54,7 +54,8 @@ AsyncLocalStorage set by `middleware/requestLog.js`), so every row of the same c
   * `REQUEST_LOG=off` turns it off. OPTIONS preflights and `GET /` are never logged.
 * **Email log:** rows for mail that was sent or failed are never capped (they are bounded by the provider's own limit);
   blocked and skipped rows share a daily budget `EMAIL_LOG_NOT_SENT_DAILY_MAX` (1500).
-* **Webhook log:** verified deliveries are never capped (Razorpay sends few); forged ones share `WEBHOOK_LOG_REJECTED_DAILY_MAX` (300).
+* **Webhook log:** verified deliveries are never capped (Razorpay sends few); forged ones share `WEBHOOK_LOG_REJECTED_DAILY_MAX` (100 per day per server), and what a forged delivery sent is kept to about 1 KB
+  (anyone can post to that URL, so the worst case is 2 servers x 100 rows x about 1.5 KB x 90 days, roughly 27 MB).
 * A budget of 0 records none of that kind. No Redis is used and no Digitap call is made by any of this.
 
 Worst case with two servers: the request log is held to `REQUEST_LOG_DAILY_BYTES` per day (5 MB), so 7 days on two servers is at

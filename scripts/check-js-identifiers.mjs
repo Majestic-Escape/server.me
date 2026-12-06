@@ -12,7 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const root = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const args = process.argv.slice(2);
-const DIRS = ["controllers", "middleware", "models", "routes", "services", "utils", "scripts", "jobs", "index.js"];
+const DIRS = ["controllers", "middleware", "models", "routes", "services", "utils", "scripts", "config/logging.js", "index.js"];
 const slash = (p) => p.replace(/\\/g, "/");
 
 function walk(p, out) {

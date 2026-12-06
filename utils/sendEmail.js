@@ -1,5 +1,7 @@
 const axios = require("axios");
 require("dotenv").config();
+const emailControl = require("../services/emailControl");
+const opsLog = require("../services/opsLog");
 
 // Configuration constants
 const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
@@ -29,14 +31,97 @@ function skipUndeliverable(recipientEmail) {
   return { skipped: true, recipientEmail };
 }
 
-async function sendEmail(recipientEmail, templateId, params, attachments = []) {
-  // Test seam (never set in a deployment): record instead of sending.
-  if (process.env.EMAIL_DISABLED === "1") {
-    sendEmail.sent = sendEmail.sent || [];
-    sendEmail.sent.push({ recipientEmail, templateId: Number(templateId), attachments: attachments.length, params });
-    return { skipped: true, recipientEmail, templateId };
+// A guest or host sign-in code was refused by the platform email switch: the
+// caller must tell the person (HTTP 503 EMAIL_PAUSED), not pretend it was sent.
+class EmailPausedError extends Error {
+  constructor(reason) {
+    super("Sign-in emails are paused");
+    this.name = "EmailPausedError";
+    this.code = "EMAIL_PAUSED";
+    this.reason = reason;
   }
-  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
+}
+
+// The one place that talks to Brevo: every sender builds its request and calls
+// this. In order:
+//  1. a reserved test address / a staging allow-list miss is skipped;
+//  2. the platform email switch (services/emailControl.js) may block it:
+//     ordinary mail is dropped, never queued, and the caller gets
+//     { skipped: true, reason }; a guest/host sign-in code throws EmailPausedError;
+//  3. the test seam (`seam`, EMAIL_DISABLED=1, never set in a deployment) records instead of sending;
+//  4. Brevo is called, with a timeout.
+// Each attempt writes one email-log row (services/opsLog.js) that never holds
+// params, text, attachments or a code.
+// kind: "template" | "notification" | "code" | "admin_code" (admin sign-in codes are never blocked)
+async function deliver({ to, kind, templateId = null, subject = null, attachments = 0, payload, errorPrefix = "Failed to send email", seam = null }) {
+  const started = Date.now();
+  const note = (status, extra = {}) => opsLog.logEmail({ to, kind, templateId, subject, attachments, status, ms: Date.now() - started, ...extra });
+  const seamed = process.env.EMAIL_DISABLED === "1" && typeof seam === "function";
+  if (!seamed && isUndeliverable(to)) {
+    note("skipped", { reason: "test_address" });
+    return skipUndeliverable(to);
+  }
+  const verdict = emailControl.decide(await emailControl.getState(), kind);
+  if (!verdict.allowed) {
+    note("blocked", { reason: verdict.reason });
+    console.log("Email blocked by the platform email switch:", { kind, reason: verdict.reason });
+    if (kind === "code") throw new EmailPausedError(verdict.reason);
+    return { skipped: true, reason: verdict.reason, recipientEmail: to };
+  }
+  if (seamed) {
+    const out = seam();
+    note("sent", { provider: "test" });
+    return out;
+  }
+  try {
+    // Make API request to Brevo
+    const response = await axios.post(BREVO_API_URL, payload, {
+      headers: {
+        accept: "application/json",
+        "api-key": process.env.BREVO_API_KEY,
+        "content-type": "application/json",
+      },
+      // A hung provider must fail the one mail (which is then retried), not hold the request until the platform kills it.
+      timeout: Number(process.env.EMAIL_TIMEOUT_MS) || 15000,
+    });
+
+    console.log("Email sent successfully:", {
+      messageId: response.data.messageId,
+      recipient: to,
+      ...(kind === "notification" ? { kind } : {}),
+    });
+    note("sent", { messageId: response.data && response.data.messageId, httpStatus: response.status });
+    return response.data;
+  } catch (error) {
+    const reason = error.response?.data?.message || error.message;
+    // Enhanced error logging
+    console.error("Error sending email:", {
+      status: error.response?.status,
+      message: reason,
+      recipient: to,
+      ...(kind === "notification" ? { kind } : {}),
+    });
+    note("failed", { httpStatus: error.response?.status, error: reason });
+    throw new Error(`${errorPrefix}: ${reason}`);
+  }
+}
+
+// Ask BEFORE saving a code, creating an account or counting against the
+// person's hourly allowance: while the platform email switch pauses guest and
+// host sign-in codes, a request must cost and leave nothing behind. null = go
+// ahead; otherwise the 503 body to answer with. Admin codes are never paused,
+// and a reserved test address is skipped later exactly as before.
+const SIGN_IN_PAUSED = Object.freeze({ success: false, code: "EMAIL_PAUSED", message: "Sign-in codes can't be sent right now. Please try again later.", statusCode: 503 });
+async function signInRefusal(email, { admin = false } = {}) {
+  if (admin || isUndeliverable(email)) return null;
+  const verdict = emailControl.decide(await emailControl.getState(), "code");
+  if (verdict.allowed) return null;
+  // the refusal happens before deliver() is reached, so it is logged here: the email log shows who could not sign in
+  opsLog.logEmail({ to: email, kind: "code", status: "blocked", reason: verdict.reason });
+  return { ...SIGN_IN_PAUSED };
+}
+
+async function sendEmail(recipientEmail, templateId, params, attachments = []) {
   // Prepare the request payload for Brevo API
   const requestPayload = {
     sender: DEFAULT_SENDER,
@@ -49,36 +134,19 @@ async function sendEmail(recipientEmail, templateId, params, attachments = []) {
     requestPayload.attachment = attachments;
   }
 
-  try {
-    // Make API request to Brevo
-    const response = await axios.post(BREVO_API_URL, requestPayload, {
-      headers: {
-        accept: "application/json",
-        "api-key": process.env.BREVO_API_KEY,
-        "content-type": "application/json",
-      },
-      // A hung provider must fail the one mail (which is then retried), not hold the request until the platform kills it.
-      timeout: Number(process.env.EMAIL_TIMEOUT_MS) || 15000,
-    });
-
-    console.log("Email sent successfully:", {
-      messageId: response.data.messageId,
-      recipient: recipientEmail,
-    });
-
-    return response.data;
-  } catch (error) {
-    // Enhanced error logging
-    console.error("Error sending email:", {
-      status: error.response?.status,
-      message: error.response?.data?.message || error.message,
-      recipient: recipientEmail,
-    });
-
-    throw new Error(
-      `Failed to send email: ${error.response?.data?.message || error.message}`
-    );
-  }
+  return deliver({
+    to: recipientEmail,
+    kind: "template",
+    templateId: requestPayload.templateId,
+    attachments: attachments.length,
+    payload: requestPayload,
+    // Test seam (never set in a deployment): record instead of sending.
+    seam: () => {
+      sendEmail.sent = sendEmail.sent || [];
+      sendEmail.sent.push({ recipientEmail, templateId: Number(templateId), attachments: attachments.length, params });
+      return { skipped: true, recipientEmail, templateId };
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -152,48 +220,34 @@ async function sendHostNotification(recipientEmail, firstName, message, opts = {
   const subject = oneLine(opts.subject) || "A message from Majestic Escape";
   const ctaUrl = opts.ctaUrl && /^https:\/\//.test(opts.ctaUrl) ? opts.ctaUrl : null;
   const view = { firstName, message, tag: opts.tag ? oneLine(opts.tag, 40) : null, ctaUrl, ctaLabel: opts.ctaLabel ? oneLine(opts.ctaLabel, 40) : null };
-  if (process.env.EMAIL_DISABLED === "1") {
-    sendEmail.sent = sendEmail.sent || [];
-    sendEmail.sent.push({ recipientEmail, templateId: null, kind: "notification", subject, params: { firstName, message }, html: notificationHtml(view) });
-    return { skipped: true, recipientEmail, kind: "notification" };
-  }
-  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
-  try {
-    const response = await axios.post(
-      BREVO_API_URL,
-      {
-        sender: DEFAULT_SENDER,
-        to: [{ email: recipientEmail }],
-        subject,
-        htmlContent: notificationHtml(view),
-        textContent: notificationText(view),
-        tags: ["notification"],
-      },
-      {
-        headers: {
-          accept: "application/json",
-          "api-key": process.env.BREVO_API_KEY,
-          "content-type": "application/json",
-        },
-        timeout: Number(process.env.EMAIL_TIMEOUT_MS) || 15000,
-      },
-    );
-    console.log("Email sent successfully:", { messageId: response.data.messageId, recipient: recipientEmail, kind: "notification" });
-    return response.data;
-  } catch (error) {
-    console.error("Error sending email:", {
-      status: error.response?.status,
-      message: error.response?.data?.message || error.message,
-      recipient: recipientEmail,
-      kind: "notification",
-    });
-    throw new Error(`Failed to send email: ${error.response?.data?.message || error.message}`);
-  }
+  return deliver({
+    to: recipientEmail,
+    kind: "notification",
+    subject,
+    payload: {
+      sender: DEFAULT_SENDER,
+      to: [{ email: recipientEmail }],
+      subject,
+      htmlContent: notificationHtml(view),
+      textContent: notificationText(view),
+      tags: ["notification"],
+    },
+    seam: () => {
+      sendEmail.sent = sendEmail.sent || [];
+      sendEmail.sent.push({ recipientEmail, templateId: null, kind: "notification", subject, params: { firstName, message }, html: notificationHtml(view) });
+      return { skipped: true, recipientEmail, kind: "notification" };
+    },
+  });
 }
 
 module.exports = {
   isUndeliverable,
   skipUndeliverable,
+  deliver,
+  signInRefusal,
+  SIGN_IN_PAUSED,
+  EmailPausedError,
+  DEFAULT_SENDER,
   sendEmail,
   sendHostNotification,
   // exported for tests

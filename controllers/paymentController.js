@@ -11,6 +11,7 @@ const cron = require("node-cron");
 const HostPayout = require("../models/HostPayout");
 const Configure = require("../models/Configure");
 const { getRazorpay } = require("../services/razorpayClient");
+const webhookLog = require("../services/webhookLog");
 const {
   PaymentError,
   createOrderForBooking,
@@ -444,6 +445,15 @@ exports.schedulecron = async (req, res) => {
 };
 
 exports.update = async (req, res) => {
+  // One log row per delivery (services/webhookLog.js), written when the answer
+  // is decided; it never changes the answer.
+  const wl = webhookLog.begin(req);
+  let signatureState = "missing";
+  let verifiedPayload;
+  const reply = (status, body, outcome, extra = {}) => {
+    webhookLog.record(wl, { httpStatus: status, outcome, signature: signatureState, payload: verifiedPayload, ...extra });
+    return res.status(status).json(body);
+  };
   try {
     console.log("Entered the Payout update Function");
     const isDev = process.env.NEXT_PUBLIC_ENV === "dev";
@@ -457,7 +467,7 @@ exports.update = async (req, res) => {
     const signature = req.headers["x-razorpay-signature"];
 
     if (!secret || !signature) {
-      return res.status(400).json({ error: "Missing signature headers" });
+      return reply(400, { error: "Missing signature headers" }, "rejected_signature", { error: secret ? undefined : "RAZORPAY_WEBHOOK_KEY is not set" });
     }
     console.log("Secret present");
     // ===============================
@@ -481,9 +491,11 @@ exports.update = async (req, res) => {
     const sigB = Buffer.from(String(signature));
     if (sigA.length !== sigB.length || !crypto.timingSafeEqual(sigA, sigB)) {
       console.warn("❌ Invalid webhook signature");
-      return res.status(400).json({ error: "Invalid signature" });
+      signatureState = "invalid";
+      return reply(400, { error: "Invalid signature" }, "rejected_signature");
     }
     console.log("Signature match");
+    signatureState = "valid";
     if (isDev) {
       console.log("✅ Webhook verified!");
     }
@@ -492,8 +504,9 @@ exports.update = async (req, res) => {
     try {
       payload = JSON.parse(rawBody);
     } catch (e) {
-      return res.status(400).json({ error: "Invalid JSON" });
+      return reply(400, { error: "Invalid JSON" }, "rejected_json");
     }
+    verifiedPayload = payload;
 
     if (isDev) {
       console.log("📦 Webhook Event:", payload.event);
@@ -504,13 +517,13 @@ exports.update = async (req, res) => {
     // be frozen with the response, silently dropping a pay-in event. Every
     // handler is idempotent, so Razorpay redelivering after a timeout is
     // harmless; a few database writes fit comfortably inside its window.
-    await processWebhookEvent(payload);
-    res.status(200).json({ received: true });
+    const result = await processWebhookEvent(payload);
+    reply(200, { received: true }, result.outcome, { error: result.error });
   } catch (error) {
     console.error("❌ Webhook error:", error);
 
     if (!res.headersSent) {
-      res.status(500).json({ error: "Webhook failed" });
+      reply(500, { error: "Webhook failed" }, "error", { error: error && error.message });
     }
   }
 };
@@ -542,18 +555,22 @@ const PAY_IN_EVENTS = new Set(["payment.captured", "payment.authorized", "order.
 // it refuses (it does not match its order) is never silent: ops are told, and
 // it is not delivered again. Anything else (a database hiccup) propagates, so
 // the webhook answers non-2xx and Razorpay retries it.
+// Returns what happened, for the webhook log (services/webhookLog.js).
+const webhookOutcome = (result) => (!result ? "processed" : result.alreadyProcessed ? "duplicate" : result.lateCapture ? "late_capture" : result.needsAttention ? "needs_attention" : "processed");
 async function applyFromWebhook(payload, p, orderId) {
   try {
-    notifyAfterWebhook(await applyPaymentSuccess({ orderId, razorpayPayment: p, paymentMethod: p.method, source: payload.event, capturedAt: eventTime(payload) }));
+    const result = await applyPaymentSuccess({ orderId, razorpayPayment: p, paymentMethod: p.method, source: payload.event, capturedAt: eventTime(payload) });
+    notifyAfterWebhook(result);
+    return webhookOutcome(result);
   } catch (err) {
     if (err instanceof PaymentError && err.code === "ORDER_NOT_FOUND") {
       console.warn("[webhook] payment for an order this system did not create; ignored", { orderId, paymentId: p.id });
-      return;
+      return "ignored_unknown_order";
     }
     if (err instanceof PaymentError && ["PAYMENT_MISMATCH", "PAYMENT_STATE"].includes(err.code)) {
       console.error("[webhook] payment refused", { orderId, paymentId: p.id, code: err.code });
       await require("../services/attention").paymentRefused({ orderId, paymentId: p.id, amountPaise: p.amount, code: err.code, message: err.message });
-      return;
+      return "refused";
     }
     throw err;
   }
@@ -563,12 +580,16 @@ async function applyFromWebhook(payload, p, orderId) {
 // when it was captured, not by when the webhook reached us.
 const eventTime = (payload) => (Number(payload && payload.created_at) > 0 ? new Date(Number(payload.created_at) * 1000) : undefined);
 
-// Process webhook asynchronously
+// Process one verified webhook. Returns { outcome, error? } for the webhook log.
+// The event name only is logged unconditionally: the full body carries the
+// customer's email, phone and card and the host's bank details (the admin log
+// keeps an allow-listed summary; dev and staging, with fake data, still log it all).
 async function processWebhookEvent(payload) {
   try {
-    console.log("Entered processing", payload);
-    console.log("Entered processing", payload.payout);
+    console.log("Entered processing", payload && payload.event);
     if (process.env.NEXT_PUBLIC_ENV === "dev") {
+      console.log("Entered processing", payload);
+      console.log("Entered processing", payload.payout);
       console.log("🔄 Processing payout webhook event:", payload);
       console.log("Payload object", payload?.payload);
       console.log("Payload2 object", payload?.payload?.payout);
@@ -580,6 +601,7 @@ async function processWebhookEvent(payload) {
       console.log("Payload2 object", payload?.payment?.entity);
     }
 
+    let outcome = "ignored_event";
     switch (payload.event) {
       // Pay-in events (Batch S): the same idempotent transition as the
       // client callback, so callback + webhook or a redelivered webhook can
@@ -588,32 +610,34 @@ async function processWebhookEvent(payload) {
       case "payment.captured":
       case "payment.authorized": {
         const p = payload?.payload?.payment?.entity;
-        if (p && p.order_id) await applyFromWebhook(payload, p, p.order_id);
+        if (p && p.order_id) outcome = await applyFromWebhook(payload, p, p.order_id);
         break;
       }
       case "order.paid": {
         const p = payload?.payload?.payment?.entity;
         const o = payload?.payload?.order?.entity;
-        if (p && (p.order_id || o?.id)) await applyFromWebhook(payload, p, p.order_id || o.id);
+        if (p && (p.order_id || o?.id)) outcome = await applyFromWebhook(payload, p, p.order_id || o.id);
         break;
       }
       case "payout.processed":
-        await handlePayoutProcessed(payload?.payload?.payout?.entity);
+        outcome = (await handlePayoutProcessed(payload?.payload?.payout?.entity)) || "processed";
         break;
       case "payout.initiated":
-        await handlePayoutInitiated(payload?.payload?.payout?.entity);
+        outcome = (await handlePayoutInitiated(payload?.payload?.payout?.entity)) || "processed";
         break;
       case "payout.reversed":
-        await handlePayoutReversed(payload?.payload?.payout?.entity);
+        outcome = (await handlePayoutReversed(payload?.payload?.payout?.entity)) || "processed";
         break;
       case "payout.updated":
         await handlePayoutUpdated(payload?.payload?.payout?.entity);
+        outcome = "noted"; // acknowledged, nothing to change
         break;
       case "payout.pending":
         await handlePayoutPending(payload?.payload?.payout?.entity);
+        outcome = "noted";
         break;
       case "payout.rejected":
-        await handlePayoutRejected(payload?.payload?.payout?.entity);
+        outcome = (await handlePayoutRejected(payload?.payload?.payout?.entity)) || "processed";
         break;
       default:
         if (process.env.NEXT_PUBLIC_ENV === "dev") {
@@ -624,10 +648,12 @@ async function processWebhookEvent(payload) {
     if (process.env.NEXT_PUBLIC_ENV === "dev") {
       console.log("✅ Event processing completed:", payload.event);
     }
+    return { outcome };
   } catch (error) {
     console.error(`❌ Error processing ${payload.event}:`, error);
     // a pay-in that failed for a passing reason is answered non-2xx, so Razorpay delivers it again
     if (PAY_IN_EVENTS.has(payload.event)) throw error;
+    return { outcome: "error", error: error && error.message };
   }
 }
 
@@ -640,7 +666,7 @@ async function handlePayoutProcessed(payment) {
     }
     if (!payment.id) {
       console.error("❌ Missing payout/payment id");
-      return;
+      return "missing_id";
     }
     const paymentProcess = await HostPayout.findOneAndUpdate(
       {
@@ -650,8 +676,9 @@ async function handlePayoutProcessed(payment) {
     );
     if (!paymentProcess) {
       console.error("❌ Payment processing failed");
-      return;
+      return "no_match";
     }
+    return "processed";
     // process.env.ENV === 'dev' && if (process.env.NEXT_PUBLIC_ENV === "dev") {
     //   console.log("Amount:", payment.amount / 100);
     // } // Convert paise to rupees
@@ -686,7 +713,7 @@ async function handlePayoutInitiated(payment) {
   }
   if (!payment.id) {
     console.error("❌ Missing payout/payment id");
-    return;
+    return "missing_id";
   }
   const paymentInitiate = await HostPayout.findOneAndUpdate(
     {
@@ -696,8 +723,9 @@ async function handlePayoutInitiated(payment) {
   );
   if (!paymentInitiate) {
     console.error("❌ Payment initiation failed");
-    return;
+    return "no_match";
   }
+  return "processed";
   // process.env.ENV === 'dev' && if (process.env.NEXT_PUBLIC_ENV === "dev") {
   //   console.log("❌ Payment Failed:", payment.id, payment.error_description);
   // }
@@ -724,7 +752,7 @@ async function handlePayoutRejected(payout) {
   }
   if (!payout.id) {
     console.error("❌ Missing payout/payment id");
-    return;
+    return "missing_id";
   }
   const payment = await HostPayout.findOneAndUpdate(
     {
@@ -734,8 +762,9 @@ async function handlePayoutRejected(payout) {
   );
   if (!payment) {
     console.error("❌ Payment rejected");
-    return;
+    return "no_match";
   }
+  return "processed";
 
   // Your existing payout failure logic
 }
@@ -746,7 +775,7 @@ async function handlePayoutReversed(payout) {
   }
   if (!payout.id) {
     console.error("❌ Missing payout/payment id");
-    return;
+    return "missing_id";
   }
   const payment = await HostPayout.findOneAndUpdate(
     {
@@ -756,8 +785,9 @@ async function handlePayoutReversed(payout) {
   );
   if (!payment) {
     console.error("❌ Payment reversed");
-    return;
+    return "no_match";
   }
+  return "processed";
 }
 
 // // controllers/paymentController.js

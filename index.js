@@ -100,6 +100,10 @@ app.use((req, res, next) => {
   next();
 });
 
+// API request log (docs/admin-logs.md): sampled, bounded, written in batches
+// after the response; before the backstop so rate-limited requests are seen too.
+app.use(require("./middleware/requestLog"));
+
 // Per-client-IP backstop for every route (utils/rateLimit.js); after CORS so
 // a browser can read the 429.
 app.use(require("./utils/rateLimit").backstop);
@@ -190,6 +194,8 @@ const connectDB = async () => {
     } catch (err) {
       console.error("[startup] index verification failed:", err.message);
     }
+    // The admin logs expire by TTL index; create it (not awaited: nothing waits for a log).
+    require("./services/opsLog").ensureIndexes();
     // SyncGuard: an in-process clock only on long-running hosts that opt in
     // (SYNC_INPROCESS_INTERVAL_MS); never on Vercel (docs/syncguard.md §5).
     require("./services/calendarSync").startTicker();
@@ -265,6 +271,8 @@ app.use("/api/v1/property-registration-no", propertyRegistrationNoRoutes);
 // app.use("/api/v1/stay", stayRoutes);
 app.use("/api/v1/review", reviewRoutes);
 app.use("/api/v1/admin", adminRoutes);
+// Platform email switch + log viewers (docs/admin-logs.md)
+app.use("/api/v1/admin", require("./routes/adminOpsRoutes"));
 app.use("/api/v1/hostData", hostRoutes);
 // KYC Routes
 app.use("/api/v1/pan-kyc", panKycRoutes);

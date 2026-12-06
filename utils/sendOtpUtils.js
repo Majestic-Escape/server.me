@@ -1,33 +1,23 @@
-// emailUtils.js
-const brevo = require("@sendinblue/client"); // Assuming Brevo SDK
-const { isUndeliverable, skipUndeliverable } = require("./sendEmail");
+// emailUtils.js: the guest login code mail. Sent by utils/sendEmail.js
+// deliver() (platform email switch, timeout, email log).
+const { deliver, DEFAULT_SENDER } = require("./sendEmail");
 
-const brevoClient = new brevo.TransactionalEmailsApi();
-brevoClient.setApiKey(
-  brevo.TransactionalEmailsApiApiKeys.apiKey,
-  process.env.BREVO_API_KEY
-);
-
+// Unpredictable (crypto): Math.random is guessable from a few outputs.
 exports.generateOtp = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return require("crypto").randomInt(100000, 1000000).toString();
 };
 
 exports.sendGuestLoginOtpEmail = async (email, name, otp) => {
-  if (isUndeliverable(email)) return skipUndeliverable(email);
-  const emailData = {
-    to: [{ email, name }],
-    sender: { email: "notify@majesticescape.in", name: "Majestic Escape" },
+  return deliver({
+    to: email,
+    kind: "code",
     subject: "Your OTP Code",
-    htmlContent: `<p>Hi ${name},</p><p>Your OTP code is <strong>${otp}</strong>. It will expire in 5 minutes.</p>`,
-  };
-
-  try {
-    await brevoClient.sendTransacEmail(emailData);
-    if (process.env.NEXT_PUBLIC_ENV === "dev") {
-      console.log("OTP email sent successfully.");
-    }
-  } catch (error) {
-    console.error("Error sending OTP email:", error);
-    throw new Error("Failed to send OTP email.");
-  }
+    payload: {
+      to: [{ email, name }],
+      sender: DEFAULT_SENDER,
+      subject: "Your OTP Code",
+      htmlContent: `<p>Hi ${name},</p><p>Your OTP code is <strong>${otp}</strong>. It will expire in 5 minutes.</p>`,
+    },
+    errorPrefix: "Failed to send OTP email",
+  });
 };

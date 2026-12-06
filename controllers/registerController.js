@@ -5,6 +5,7 @@ const { generateOTP, sendOTP } = require("../utils/otpUtils");
 const { testLoginCodeFor } = require("../utils/testLoginCode");
 const { sendWelcomeMail } = require("../utils/sendWelcomeMail");
 const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
+const { signInRefusal, SIGN_IN_PAUSED } = require("../utils/sendEmail");
 const jwt = require("jsonwebtoken");
 
 const capitalize = (str) =>
@@ -49,6 +50,9 @@ const requestOTP = async (req, res) => {
           fields: { email, phoneNumber },
         });
       } else {
+        // Emails paused by the admin: say so before anything is saved or counted.
+        const paused = await signInRefusal(email);
+        if (paused) return res.status(503).json({ requestType: "REGISTRATION_OTP_REQUEST", ...paused });
         const limited = await codeSendLimit(req, email);
         if (limited) return refuse(res, limited, { requestType: "REGISTRATION_OTP_REQUEST" });
 
@@ -70,6 +74,7 @@ const requestOTP = async (req, res) => {
           await sendOTP(email, otp, existingUser.firstName);
         } catch (error) {
           console.error("Error sending OTP:", error);
+          if (error && error.code === "EMAIL_PAUSED") return res.status(503).json({ requestType: "REGISTRATION_OTP_REQUEST", ...SIGN_IN_PAUSED });
           return res.status(500).json({
             requestType: "REGISTRATION_OTP_REQUEST",
             success: false,
@@ -134,6 +139,8 @@ const requestOTP = async (req, res) => {
         // A form the schema rejects is answered as before and uses none of
         // the sender's codes; a refused code creates no account.
         await user.validate();
+        const paused = await signInRefusal(email);
+        if (paused) return res.status(503).json({ requestType: "REGISTRATION_OTP_REQUEST", ...paused });
         const limited = await codeSendLimit(req, email);
         if (limited) return refuse(res, limited, { requestType: "REGISTRATION_OTP_REQUEST" });
         await user.save();
@@ -142,6 +149,7 @@ const requestOTP = async (req, res) => {
           await sendOTP(email, otp, name);
         } catch (error) {
           console.error("Error sending OTP:", error);
+          if (error && error.code === "EMAIL_PAUSED") return res.status(503).json({ requestType: "REGISTRATION_OTP_REQUEST", ...SIGN_IN_PAUSED });
           return res.status(500).json({
             requestType: "REGISTRATION_OTP_REQUEST",
             success: false,

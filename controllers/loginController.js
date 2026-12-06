@@ -3,6 +3,7 @@ const User = require("../models/User");
 const { generateOTP, sendOTP } = require("../utils/loginOtpUtils");
 const { testLoginCodeFor } = require("../utils/testLoginCode");
 const { codeSendLimit, codeVerifyLimit, refuse } = require("../utils/rateLimit");
+const { signInRefusal, SIGN_IN_PAUSED } = require("../utils/sendEmail");
 
 const jwt = require("jsonwebtoken");
 
@@ -71,6 +72,10 @@ const requestOTP = async (req, res) => {
       });
     }
 
+    // Emails paused by the admin: say so before anything is saved or counted. `admin` is only true here for a real admin account (403 above otherwise).
+    const paused = await signInRefusal(email, { admin: !!admin });
+    if (paused) return res.status(503).json({ requestType: "LOGIN_OTP_REQUEST", ...paused });
+
     const limited = await codeSendLimit(req, email);
     if (limited) return refuse(res, limited, { requestType: "LOGIN_OTP_REQUEST" });
 
@@ -86,7 +91,7 @@ const requestOTP = async (req, res) => {
     // Save user and send OTP
     await existingUser.save();
     const name = existingUser.firstName + " " + existingUser.lastName;
-    await sendOTP(email, otp, name);
+    await sendOTP(email, otp, name, "email", { admin: !!admin });
 
     return res.status(200).json({
       requestType: "LOGIN_OTP_REQUEST",
@@ -98,6 +103,8 @@ const requestOTP = async (req, res) => {
     });
   } catch (error) {
     console.error("Error in requestOTP:", error);
+    // the switch was flipped between the check above and the send: the same answer as the check gives
+    if (error && error.code === "EMAIL_PAUSED") return res.status(503).json({ requestType: "LOGIN_OTP_REQUEST", ...SIGN_IN_PAUSED });
 
     return res.status(500).json({
       requestType: "LOGIN_OTP_REQUEST",

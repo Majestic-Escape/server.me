@@ -60,6 +60,10 @@ async function seed() {
 
 test.before(async () => {
   await h.start();
+  // This file seeds the request log itself and counts its rows: the app must not add rows of its own for the test's
+  // API calls, whatever REQUEST_LOG the whole suite runs with (the suite is also run once with it on).
+  process.env.REQUEST_LOG = "off";
+  require("../../services/opsLog").__resetConfig();
   ADMIN = await h.makeAdmin({ firstName: "Olivia", lastName: "Owner", email: "olivia@example.com" });
   AT = h.adminToken(ADMIN);
   GUEST = await h.makeUser({ firstName: "Gita", lastName: "Guest" });
@@ -135,6 +139,16 @@ test("a page size of 0, a negative one or text never means 'every row': the view
   const second = await get("/requests?limit=0&page=2");
   assert.equal(second.body.data.length, 7, "the second page of 20 starts at row 21");
   assert.equal((await get("/audit?limit=0")).body.limit, 20, "the audit trail never expires: it must not be dumped whole either");
+});
+
+test("an absurd page number is an empty page, not a database error", async () => {
+  for (const page of ["99999999999999999999", "1e400", "9007199254740993", "-5", "0"]) {
+    const r = await get(`/requests?page=${page}`);
+    assert.equal(r.status, 200, `page=${page}: ${JSON.stringify(r.body).slice(0, 120)}`);
+    assert.ok(Array.isArray(r.body.data));
+  }
+  assert.equal((await get("/requests?page=99999999999999999999")).body.data.length, 0);
+  assert.equal((await get("/requests?page=-5")).body.page, 1);
 });
 
 test("requests: a date range limits by time and a bad value is a 400, not an unfiltered list", async () => {

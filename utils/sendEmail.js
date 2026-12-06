@@ -106,6 +106,17 @@ async function deliver({ to, kind, templateId = null, subject = null, attachment
   }
 }
 
+// Ask BEFORE saving a code, creating an account or counting against the
+// person's hourly allowance: while the platform email switch pauses guest and
+// host sign-in codes, a request must cost and leave nothing behind. null = go
+// ahead; otherwise the 503 body to answer with. Admin codes are never paused,
+// and a reserved test address is skipped later exactly as before.
+async function signInRefusal(email, { admin = false } = {}) {
+  if (admin || isUndeliverable(email)) return null;
+  if (emailControl.decide(await emailControl.getState(), "code").allowed) return null;
+  return { success: false, code: "EMAIL_PAUSED", message: "Sign-in codes can't be sent right now. Please try again later.", statusCode: 503 };
+}
+
 async function sendEmail(recipientEmail, templateId, params, attachments = []) {
   // Prepare the request payload for Brevo API
   const requestPayload = {
@@ -229,6 +240,7 @@ module.exports = {
   isUndeliverable,
   skipUndeliverable,
   deliver,
+  signInRefusal,
   EmailPausedError,
   DEFAULT_SENDER,
   sendEmail,

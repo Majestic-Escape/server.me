@@ -100,6 +100,10 @@ app.use((req, res, next) => {
   next();
 });
 
+// API request log (docs/admin-logs.md): sampled, bounded, written in batches
+// after the response; before the backstop so rate-limited requests are seen too.
+app.use(require("./middleware/requestLog"));
+
 // Per-client-IP backstop for every route (utils/rateLimit.js); after CORS so
 // a browser can read the 429.
 app.use(require("./utils/rateLimit").backstop);

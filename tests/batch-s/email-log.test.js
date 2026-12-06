@@ -284,3 +284,9 @@ test("a sign-in code mail found through the real route points back at the reques
     opsLog().__resetConfig();
   }
 });
+
+test("a provider error that echoes a secret never keeps it", async () => {
+  opsLog().logEmail({ to: "a@gmail.com", kind: "template", status: "failed", error: "Invalid key Bearer abcdef1234567890XYZ for card 4111 1111 1111 1111" });
+  const [row] = await rows();
+  assert.equal(row.error, "Invalid key Bearer [token] for card [card number]");
+});

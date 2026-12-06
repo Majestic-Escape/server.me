@@ -117,7 +117,7 @@ function record(rec, { httpStatus, outcome, signature, payload, error }) {
       country: rec.country,
       ray: opsLog.clean(rec.ray, 40),
       rid: opsLog.clean(rec.rid, 32),
-      error: opsLog.clean(error, 300),
+      error: cap.cleanSecret(error, 300),
       ...sent,
     });
   } catch (err) {

@@ -23,7 +23,7 @@ function noteFailure(name, err) {
   console.error(`[ops-log] ${name} write failed`, err && (err.code || err.name || err.message));
 }
 
-const { clean, finite, compact, scrub, cappedJson, multiline } = require("./logCapture");
+const { clean, finite, compact, scrub, cappedJson, multiline, cleanSecret } = require("./logCapture");
 const requestContext = require("./requestContext");
 
 // --- daily budgets (per server process, per UTC day) -------------------------
@@ -121,7 +121,7 @@ function logEmail(row) {
       provider: clean(row.provider, 20),
       messageId: clean(row.messageId, 200),
       httpStatus: finite(row.httpStatus),
-      error: clean(row.error, 300),
+      error: cleanSecret(row.error, 300),
       attachments: finite(row.attachments) || undefined,
       ms: finite(row.ms),
       from: clean(row.from, 200),
@@ -266,7 +266,7 @@ const rowBytes = (row) => Buffer.byteLength(JSON.stringify(row));
 /** What the lazy `detail()` of a kept row may add: each value bounded again here, so this is the one place that sets the limits. */
 function detailFields(d) {
   if (!d || typeof d !== "object") return {};
-  const err = d.err && typeof d.err === "object" ? { name: clean(d.err.name, 60), message: clean(d.err.message, 300), stack: Array.isArray(d.err.stack) ? d.err.stack.slice(0, 7).map((l) => clean(l, 160)).filter(Boolean) : undefined } : undefined;
+  const err = d.err && typeof d.err === "object" ? { name: clean(d.err.name, 60), message: cleanSecret(d.err.message, 300), stack: Array.isArray(d.err.stack) ? d.err.stack.slice(0, 7).map((l) => clean(l, 160)).filter(Boolean) : undefined } : undefined;
   return {
     rid: clean(d.rid, 32),
     server: clean(d.server, 40),
@@ -280,7 +280,7 @@ function detailFields(d) {
     resBytes: finite(d.resBytes),
     body: d.body && typeof d.body === "object" ? d.body : undefined,
     bodyHidden: d.bodyHidden ? true : undefined,
-    message: clean(d.message, 300),
+    message: cleanSecret(d.message, 300),
     reply: d.reply && typeof d.reply === "object" ? d.reply : undefined,
     err,
   };

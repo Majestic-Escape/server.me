@@ -235,8 +235,8 @@ async function main() {
         const MIN = 60 * 1000, HOUR = 60 * MIN, DAY = 24 * HOUR;
         const qa = (rows) => rows.map((r) => ({ ...r, qa: true }));
         const A = require("../../models/ApiRequestLog"), W = require("../../models/WebhookLog"), E = require("../../models/EmailLog"), L = require("../../models/AdminAuditLog");
-        await Promise.all([A, W, E].map((M) => M.collection.deleteMany({ qa: true })));
-        await L.collection.deleteMany({ qa: true });
+        // every log row, not only the tagged ones: rows the app wrote itself (a browser test signing in, a switch change) would change which row is "the newest"
+        await Promise.all([A, W, E, L].map((M) => M.collection.deleteMany({})));
         const routes = [["GET", "/api/v1/properties/search-properties", 200], ["GET", "/api/v1/site/sections", 200], ["POST", "/api/v1/booking/", 201], ["POST", "/api/v1/login/request-otp", 200], ["PATCH", "/api/v1/guests/ban/:id", 200], ["GET", "/api/v1/booking/check-dates/:id", 200], ["POST", "/api/v1/payment/create-order", 400], ["GET", "/api/v1/admin/me", 401], ["POST", "/api/v1/payment/verify-payment", 500], ["GET", "/api/v1/guests/", 403]];
         const reqs = [];
         for (let i = 0; i < 70; i++) {

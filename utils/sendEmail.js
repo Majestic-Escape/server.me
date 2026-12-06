@@ -50,12 +50,16 @@ class EmailPausedError extends Error {
 //     { skipped: true, reason }; a guest/host sign-in code throws EmailPausedError;
 //  3. the test seam (`seam`, EMAIL_DISABLED=1, never set in a deployment) records instead of sending;
 //  4. Brevo is called, with a timeout.
-// Each attempt writes one email-log row (services/opsLog.js) that never holds
-// params, text, attachments or a code.
+// Each attempt writes one email-log row (services/opsLog.js): to, from, what it was (a
+// template's values or a notification's text), what the provider answered and which call
+// caused it. Never a sign-in code (those mails keep no values), a token or an attachment's bytes.
 // kind: "template" | "notification" | "code" | "admin_code" (admin sign-in codes are never blocked)
 async function deliver({ to, kind, templateId = null, subject = null, attachments = 0, payload, errorPrefix = "Failed to send email", seam = null }) {
   const started = Date.now();
-  const note = (status, extra = {}) => opsLog.logEmail({ to, kind, templateId, subject, attachments, status, ms: Date.now() - started, ...extra });
+  const sender = payload && payload.sender;
+  const content = kind === "template" ? { params: payload && payload.params } : kind === "notification" ? { text: payload && payload.textContent } : {};
+  const from = sender && sender.email ? `${sender.name ? `${sender.name} ` : ""}<${sender.email}>` : undefined;
+  const note = (status, extra = {}) => opsLog.logEmail({ to, kind, templateId, subject, attachments, status, ms: Date.now() - started, from, ...content, ...extra });
   const seamed = process.env.EMAIL_DISABLED === "1" && typeof seam === "function";
   if (!seamed && isUndeliverable(to)) {
     note("skipped", { reason: "test_address" });
@@ -101,7 +105,7 @@ async function deliver({ to, kind, templateId = null, subject = null, attachment
       recipient: to,
       ...(kind === "notification" ? { kind } : {}),
     });
-    note("failed", { httpStatus: error.response?.status, error: reason });
+    note("failed", { httpStatus: error.response?.status, error: reason, errorCode: error.response?.data?.code });
     throw new Error(`${errorPrefix}: ${reason}`);
   }
 }

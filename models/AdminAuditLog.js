@@ -5,6 +5,9 @@
 // PII policy: ids, the before/after names of a rename (that *is* the audit),
 // a deleted listing's title/host id/photo keys and the KYC log id — never
 // emails, document bytes or full URLs. Console logs never carry any of it.
+// Where and how the action was made (an admin's row only): the caller's address
+// (IPv6 cut to its /64), user agent, method + route pattern, country and the id of
+// the API request (services/adminAudit.js).
 const mongoose = require("mongoose");
 
 const ACTIONS = [
@@ -45,6 +48,14 @@ const adminAuditLogSchema = new mongoose.Schema(
     targetKey: { type: String },
     details: { type: mongoose.Schema.Types.Mixed },
     createdAt: { type: Date, default: Date.now },
+    // --- where and how (added 2026-12-06; older rows and scheduled tasks lack them) ---
+    ip: String,
+    ua: String,
+    method: String,
+    route: String,
+    country: String,
+    ray: String,
+    rid: String,
   },
   { versionKey: false },
 );

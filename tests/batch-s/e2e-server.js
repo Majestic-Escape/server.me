@@ -286,6 +286,61 @@ async function main() {
           audit(6, { actorId: ADMIN._id, action: "kyc.document.view", targetType: "User", targetId: HOST._id, details: {} }),
           audit(24 * 9, { actorId: ADMIN._id, action: "refund.retried", targetType: "Payment", targetId: new mongoose.Types.ObjectId(), details: { amountPaise: 5760 } }),
         ]));
+        // the rest of every call, so the record view of each log has everything to show
+        // (path, query, headers, body, answer, error; the payload, the values of a mail, who and from where of an entry)
+        const RID = "a1b2c3d4e5f60718"; // one API call that left a row in every log
+        const rid = () => crypto.randomBytes(8).toString("hex");
+        const COUNTRIES = ["IN", "IN", "US", "GB", "AE"];
+        const UAS = [
+          "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36",
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_4 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Mobile/15E148 Safari/604.1",
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0",
+          "Mozilla/5.0 (X11; Linux x86_64; rv:127.0) Gecko/20100101 Firefox/127.0",
+        ];
+        const richReqs = await A.collection.find({ qa: true }).sort({ at: -1 }).toArray();
+        for (const [i, r] of richReqs.entries()) {
+          const write = r.method !== "GET";
+          const set = {
+            rid: i === 0 ? RID : rid(),
+            server: i % 2 ? "me-c" : "me-d",
+            path: String(r.route).replace(/:id/g, "64b00000000000000000010" + (i % 9)),
+            host: "api.majesticescape.in",
+            country: COUNTRIES[i % 5],
+            ray: "8e" + (1000 + i) + "abc-BOM",
+            resBytes: 300 + i * 11,
+            headers: { "accept-language": "en-IN,en;q=0.9", origin: "https://www.majesticescape.in", referer: "https://www.majesticescape.in/stay/goa-north-beach-villa", ...(write ? { "content-type": "application/json", "content-length": String(180 + i) } : {}), "x-forwarded-proto": "https" },
+            ...(r.ua && !/[<]/.test(r.ua) && i % 3 ? {} : { ua: UAS[i % 4] }),
+            ...(r.actorKind === "admin" ? { actorId: String(ADMIN._id) } : r.actorKind === "user" ? { actorId: String(i % 3 === 0 ? HOST._id : GUEST._id) } : {}),
+            ...(write ? { reqBytes: 180 + i, body: { propertyId: "64b000000000000000000222", guests: 2 + (i % 4), checkIn: "2026-12-20", checkOut: "2026-12-23", note: "Late arrival, please keep the gate open" } } : { query: { page: "2", sort: "-at", q: "villa" } }),
+            ...(r.status >= 400 ? { message: r.status === 401 ? "Authentication required" : r.status === 429 ? "Too many requests. Please try again later." : r.status >= 500 ? "Something went wrong. Please try again." : "Invalid request", reply: { success: false, code: r.code || "REQUEST_REFUSED", message: "The request was refused", statusCode: r.status } } : {}),
+            ...(r.status >= 500 ? { err: { name: "MongoServerError", message: "connection 4 to atlas-shard-00-02 timed out", stack: ["at Connection.onTimeout (./node_modules/mongodb/lib/cmap/connection.js:312:14)", "at listOnTimeout (node:internal/timers:581:17)", "at process.processTimers (node:internal/timers:519:7)"] } } : {}),
+          };
+          await A.collection.updateOne({ _id: r._id }, { $set: set });
+        }
+        const payloadOf = (w) => ({ entity: "event", event: w.event, created_at: 1765000000, contains: ["payment"], payload: { payment: { entity: { id: w.paymentId || "pay_x", order_id: w.orderId || "order_x", amount: w.amount || 100, currency: "INR", status: "captured", method: "upi", fee: 3540, tax: 540, email: "as***@gmail.com", contact: "********3210", vpa: "as***@okhdfcbank", notes: { bookingId: "64b000000000000000000333" }, acquirer_data: { rrn: "634512345678", upi_transaction_id: "ABCD1234" } } } } });
+        const hooks = await W.collection.find({ qa: true }).sort({ at: -1 }).toArray();
+        for (const [i, w] of hooks.entries()) {
+          await W.collection.updateOne({ _id: w._id }, { $set: {
+            rid: i === 0 ? RID : rid(), ip: w.ip || "52.66.120." + (10 + i), country: "IN", ua: "Razorpay-Webhook/1.0", host: "api.majesticescape.in", ray: "8f" + (2000 + i) + "abc-BOM",
+            headers: { "content-type": "application/json", "content-length": String(w.bodyBytes || 900), "x-forwarded-proto": "https" },
+            ...(w.signature === "valid" ? { payload: payloadOf(w) } : { bodyPreview: "{\"event\":\"payment.captured\",\"note\":\"not signed by Razorpay\"}" }),
+          } });
+        }
+        const mails = await E.collection.find({ qa: true }).sort({ at: -1 }).toArray();
+        for (const [i, m] of mails.entries()) {
+          await E.collection.updateOne({ _id: m._id }, { $set: {
+            from: "Majestic Escape <notify@majesticescape.in>", rid: i === 0 ? RID : rid(),
+            ...(m.kind === "template" ? { params: { firstName: "Asha", propertyName: "Villa Aurora", checkIn: "2026-12-20", checkOut: "2026-12-23", total: 15900, userUrl: "https://www.majesticescape.in/rating?token=[hidden]&booking=64b000000000000000000333" } } : {}),
+            ...(m.kind === "notification" ? { text: "Hi Admin,\n\nThe payment pay_QA4 could not be recorded on its booking. Razorpay has taken the money.\n\nOpen Majestic Escape: https://www.majesticescape.in/admin\n\nThis is an automated message from Majestic Escape." } : {}),
+            ...(i % 2 === 0 ? { trigger: { method: "POST", route: "/api/v1/booking/:id/confirm", actorKind: "user", actorId: String(GUEST._id) } } : {}),
+            ...(m.status === "failed" ? { errorCode: "invalid_parameter" } : {}),
+          } });
+        }
+        const trail = await L.collection.find({ qa: true }).sort({ createdAt: -1 }).toArray();
+        for (const [i, a] of trail.entries()) {
+          if (a.actorKind === "system") continue;
+          await L.collection.updateOne({ _id: a._id }, { $set: { ip: "49.37.88." + (10 + i), ua: UAS[i % 4], method: "PATCH", route: "/api/v1/admin/email-control", country: "IN", ray: "90" + (3000 + i) + "abc-BOM", rid: i === 0 ? RID : rid() } });
+        }
         return res.end(JSON.stringify({ ok: true, requests: reqs.length }));
       }
       // /seed-admin-lists?n=30 — extra guests / listings / bookings / payments /

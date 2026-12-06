@@ -132,6 +132,38 @@ exports.listConnections = async (req, res) => {
   }
 };
 
+// GET /calendarSync/host/overview: where each of the signed-in host's stays in
+// review or live stands on calendar sync (docs/host-calendar-reminder.md).
+// The stays come from the actor's own account; a client-supplied id is never read.
+exports.hostOverview = async (req, res) => {
+  try {
+    const actor = await authz.resolveActor(req);
+    // Hosts are user accounts; an admin has no stays of their own.
+    const data = actor && actor.kind === "user" ? await calendarSync.reminder.hostOverview({ actorId: actor.id }) : { paused: false, needsAction: 0, listings: [] };
+    return res.json({ success: true, data });
+  } catch (err) {
+    return handle(res, err, "host overview");
+  }
+};
+
+// POST /calendarSync/properties/:propertyId/only-here { onlyHere: boolean }
+exports.setOnlyHere = async (req, res) => {
+  try {
+    const listing = await propertyFor(req, res);
+    if (!listing) return;
+    const actor = await authz.resolveActor(req);
+    // The host's own statement: an admin acting on a listing cannot make it.
+    if (!authz.isListingHost(actor, listing)) return fail(res, 403, "FORBIDDEN", "Only the stay's host can say this.");
+    const onlyHere = (req.body || {}).onlyHere;
+    if (typeof onlyHere !== "boolean") return fail(res, 400, "VALIDATION", "onlyHere must be true or false");
+    await calendarSync.reminder.setOnlyHere({ listing, actorId: actor.id, onlyHere });
+    const data = await connections.list({ listing, req });
+    return res.json({ success: true, data });
+  } catch (err) {
+    return handle(res, err, "only here");
+  }
+};
+
 exports.createConnection = async (req, res) => {
   try {
     const listing = await propertyFor(req, res);

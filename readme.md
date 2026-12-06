@@ -1599,7 +1599,7 @@ module.exports = Chat;
 
 ## Deploy
 
-Production runs on the Oracle servers (see `majestic-escape-ops`, `oracle/README.md`). Every commit on `production` is deployed automatically within a few minutes by `me-autodeploy` (`oracle/deploy/autodeploy.sh`): me-b first, then me-a, each with a health check and automatic rollback, and an email to the owner per deploy. `me-autodeploy` also deploys `development` (the default branch) to dev and `staging` to staging.
+Production runs on the Oracle servers (see `majestic-escape-ops`, `oracle/README.md`). Every commit on `production` is deployed automatically within a few minutes by `me-autodeploy` (`oracle/deploy/autodeploy.sh`): me-d first, then me-c, each with a health check and automatic rollback, and an email to the owner per deploy. `me-autodeploy` also deploys `development` (the default branch) to dev and `staging` to staging.
 
 To ship a change, branch from `development` and open a PR into it. Once merged, it is on dev within minutes. When it works on dev, open a PR from `development` to `staging` and check it on staging. Then open a PR from `staging` to `production`. Never push to `production` directly. To undo a live change, revert it on `production`. The revert deploys itself.
 

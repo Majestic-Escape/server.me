@@ -448,11 +448,12 @@ async function legacyImport({ listing, actorId, url: rawUrl, now = new Date() })
 
 // --- reads ---------------------------------------------------------------------
 // Counts of imported rows by connection id, for one stay or several (the host
-// reminder reads all of a host's stays at once).
-async function rowCountsFor(propertyIds, now) {
+// reminder reads all of a host's stays at once). connectionIds, when given,
+// narrows the read to those connections' rows (the connection index).
+async function rowCountsFor(propertyIds, now, connectionIds = null) {
   const today = new Date(utcDayNumber(now) * DAY_MS);
   const agg = await Booking.aggregate([
-    { $match: { propertyId: { $in: propertyIds.map((id) => new mongoose.Types.ObjectId(String(id))) }, source: "ical", "external.connectionId": { $exists: true }, "external.state": { $in: BLOCKING_ROWS }, checkOut: { $gt: today } } },
+    { $match: { propertyId: { $in: propertyIds.map((id) => new mongoose.Types.ObjectId(String(id))) }, source: "ical", "external.connectionId": connectionIds ? { $in: connectionIds } : { $exists: true }, "external.state": { $in: BLOCKING_ROWS }, checkOut: { $gt: today } } },
     {
       $group: {
         _id: "$external.connectionId",

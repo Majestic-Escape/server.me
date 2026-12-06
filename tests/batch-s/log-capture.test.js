@@ -294,7 +294,7 @@ test("a link keeps its address but not the secret in it: a token parameter or a 
     d: "https://www.majesticescape.in/stay/goa-villa?guests=2",
   });
   assert.equal(out.a, `https://www.majesticescape.in/rating?token=[hidden]&booking=${OID}`);
-  assert.equal(out.b, "https://www.majesticescape.in/verify/:long");
+  assert.equal(out.b, "https://www.majesticescape.in/verify/[token]", "a JWT anywhere in a value is replaced before the link is read");
   assert.ok(out.c.includes("X-Amz-Signature=[hidden]") && out.c.includes("X-Amz-Credential=[hidden]") && out.c.includes("X-Amz-Date=20261206"), out.c);
   assert.equal(out.d, "https://www.majesticescape.in/stay/goa-villa?guests=2");
 });
@@ -307,4 +307,112 @@ test("a huge string is cut before anything is copied or scanned: a 20 MB body co
   assert.match(out.image, /^\[data: image\/png, ~\d+ KB\]$/);
   assert.ok(out.plain.length <= 301);
   assert.ok(ms < 300, `took ${ms} ms`);
+});
+
+// --- hardening after an independent review (2026-12-06): names written in other ways, secrets inside text -------------
+
+test("a secret is hidden however its name is written: joined lowercase, abbreviations, other codes, expiry, bank, key material", () => {
+  const { scrub } = cap();
+  const secret = [
+    "userpassword", "newpassword", "accesstoken", "cardnumber", "CARDNUMBER", "sessionid", "PHPSESSID", "pw", "xsrf", "hmac", "creds", "totp", "ccv", "cvv2", "passkey",
+    "passCode", "pass_code", "smsCode", "emailCode", "mfaCode", "twoFactorCode", "backupCode", "recoveryCode", "oauthCode", "one_time_code", "verifCode", "totpCode", "confirmationCode",
+    "expMonth", "expYear", "exp_month", "cardExp", "validThru", "bankAcc", "beneficiaryAccount", "bank_account", "routingNumber", "payerUpiId", "uidai", "privateKeyPem", "accessKeyId", "key",
+  ];
+  for (const k of secret) assert.equal(scrub({ [k]: "S3CR3T" })[k], HIDDEN, `${k} must be hidden`);
+  const fine = [
+    "postalCode", "countryCode", "couponCode", "promoCode", "referralCode", "inviteCode", "currencyCode", "stateCode", "errorCode", "statusCode", "hsnCode", "languageCode", "bookingCode", "pincode",
+    "firstName", "email", "phone", "bookingId", "razorpay_payment_id", "razorpay_order_id", "description", "notes", "message", "cc", "bookingReference", "fund_account_id", "arn",
+  ];
+  for (const k of fine) assert.equal(scrub({ [k]: "ok-value" })[k], "ok-value", `${k} is not a secret`);
+  const q = cap().scrubQuery({ sig: "s", auth: "a", page: "2" });
+  assert.deepEqual(q, { sig: HIDDEN, auth: HIDDEN, page: "2" });
+});
+
+test("a secret inside a sentence, a JSON string or a number is hidden too", () => {
+  const { scrub } = cap();
+  const out = scrub({
+    a: "Authorization: Bearer abcdef1234567890XYZ",
+    b: `Here is my JWT ${JWT} please check`,
+    c: '{"password":"Hunter2x","name":"Asha"}',
+    d: "my card is 4111 1111 1111 1111 thanks",
+    e: "4111.1111.1111.1111",
+    f: "4111 1111 1111 1111",
+    g: 4111111111111111,
+    h: "rzp_live_AbCdEf123456789012",
+    i: "key is AKIAIOSFODNN7EXAMPLE here",
+    j: "Your password is Hunter2!",
+    k: "Your OTP is 123456",
+    l: "password: hunter22",
+    m: "see https://example.com/cb?token=abc123 now",
+    n: `${JWT}==`,
+    o: `${"a".repeat(35)}9 trailing words`,
+    p: "Your token is expired",
+    q: "order 1234567890123456 placed",
+    r: "call 9876543210 now",
+  });
+  assert.equal(out.a, "Authorization: Bearer [token]");
+  assert.equal(out.b, "Here is my JWT [token] please check");
+  assert.deepEqual(JSON.parse(out.c), { password: HIDDEN, name: "Asha" });
+  assert.equal(out.d, "my card is [card number] thanks");
+  assert.equal(out.e, "[card number]");
+  assert.equal(out.f, "[card number]");
+  assert.equal(out.g, "[card number]");
+  assert.equal(out.h, "[token]");
+  assert.equal(out.i, "key is [token] here");
+  assert.equal(out.j, "Your password is [hidden]");
+  assert.equal(out.k, "Your OTP is [hidden]");
+  assert.equal(out.l, "password: [hidden]");
+  assert.equal(out.m, "see https://example.com/cb?token=[hidden] now");
+  assert.equal(out.n, "[token]");
+  assert.equal(out.o, "[token] trailing words");
+  assert.equal(out.p, "Your token is expired", "a sentence about a token is not a secret");
+  assert.equal(out.q, "order 1234567890123456 placed", "a number that fails the card checksum is not a card");
+  assert.equal(out.r, "call 9876543210 now", "a phone number is not a card");
+});
+
+test("a link keeps its address but loses a secret in its fragment or its user:password part", () => {
+  const { scrub } = cap();
+  const out = scrub({ a: "https://example.com/cb#access_token=abc123XYZ&state=s1", b: "https://user:Hunter2x@example.com/x", c: "https://example.com/page#section-2" });
+  assert.equal(out.a, "https://example.com/cb#access_token=[hidden]&state=s1");
+  assert.equal(out.b, "https://[hidden]@example.com/x");
+  assert.equal(out.c, "https://example.com/page#section-2");
+});
+
+test("a header that names a secret is dropped and a header value cannot carry one", () => {
+  const { headersOf } = cap();
+  const h = headersOf({ headers: { "x-app-token": "abc", "x-app-version": "1.4.2", "x-client-meta": `tok ${JWT}`, "x-app-api-key": "k" } });
+  assert.equal(h["x-app-token"], undefined);
+  assert.equal(h["x-app-api-key"], undefined);
+  assert.equal(h["x-app-version"], "1.4.2");
+  assert.equal(h["x-client-meta"], "tok [token]");
+});
+
+test("the mail text helper hides the same secrets inside a sentence", () => {
+  const { multiline } = cap();
+  const text = multiline(`Hi,\n\nYour OTP is 123456\nCard 4111 1111 1111 1111\nBearer abcdef1234567890XYZ\nSee https://example.com/v#token=abc123XYZ`, 500);
+  assert.ok(!/123456|4111|abcdef1234567890XYZ|abc123XYZ/.test(text), text);
+  assert.match(text, /^Hi,\n\nYour OTP is \[hidden\]\nCard \[card number\]\nBearer \[token\]\nSee https:\/\/example\.com\/v#token=\[hidden\]$/);
+});
+
+test("odd or hostile input cannot make the helpers throw or balloon", () => {
+  const { scrub, realPath } = cap();
+  const started = process.hrtime.bigint();
+  assert.doesNotThrow(() => realPath(`/${"a1".repeat(10 * 1024 * 1024)}`));
+  assert.ok(realPath(`/${"a1".repeat(10 * 1024 * 1024)}`).length <= 300);
+  assert.ok(Number(process.hrtime.bigint() - started) / 1e6 < 500, "a huge path is cut before anything scans it");
+  assert.ok(scrub({ n: 10n ** 100000n }).n.length <= 301, "a huge BigInt is cut like any string");
+  const o = {};
+  Object.defineProperty(o, "x", { enumerable: true, get() { throw new Error("boom"); } });
+  o.y = 1;
+  assert.deepEqual(scrub(o), { x: "[unreadable]", y: 1 });
+  assert.equal(scrub(new Proxy({}, { ownKeys() { throw new Error("nope"); } })), "[unreadable]");
+});
+
+test("a calendar feed URL is a capability link: the calendar sync routes keep only ids, and a webcal link is scrubbed like an https one", () => {
+  const { scrubBody, scrub } = cap();
+  const s = scrubBody({ url: "https://www.airbnb.co.in/calendar/ical/123456.ics?s=SECRETTOKEN", propertyId: OID, name: "Airbnb" }, "/api/v1/calendarSync/saveCalendar");
+  assert.equal(s.hidden, true);
+  assert.equal(s.body.url, HIDDEN);
+  assert.equal(s.body.propertyId, OID);
+  assert.equal(scrub({ feed: "webcal://example.com/cal.ics?token=SECRETTOKEN&x=1" }).feed, "webcal://example.com/cal.ics?token=[hidden]&x=1");
 });

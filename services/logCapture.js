@@ -36,26 +36,40 @@ const words = (key) =>
     .split(/[^a-z0-9]+/)
     .filter(Boolean);
 const SECRET_WORDS = new Set([
-  "password", "passwd", "pwd", "passcode", "passphrase", "secret", "token", "otp", "cvv", "cvc", "csc", "authorization", "cookie", "cookies",
-  "apikey", "signature", "credential", "credentials", "pin", "mpin", "aadhaar", "aadhar", "passport", "pan", "ifsc", "iban", "vpa", "expiry",
-  "expiration", "session", "sid", "jwt", "bearer",
+  "password", "passwd", "pwd", "pw", "passcode", "passkey", "passphrase", "secret", "token", "otp", "totp", "cvv", "cvc", "ccv", "csc", "authorization", "cookie", "cookies",
+  "apikey", "signature", "sig", "credential", "credentials", "creds", "hmac", "xsrf", "pem", "mnemonic", "pin", "mpin", "aadhaar", "aadhar", "uidai", "passport", "pan", "ifsc", "iban",
+  "vpa", "expiry", "expiration", "exp", "session", "sessid", "sid", "jwt", "bearer",
 ]);
+// the name as one lower-case word (userpassword, CARDNUMBER, PHPSESSID): the word split above cannot see inside it
+const SECRET_STEMS = /(password|passwd|passcode|passphrase|secret|token|cardnumber|cardno|cvv|cvc|accountnumber|accountno|accesskey|apikey|privatekey|sessionid|sessid|signature|authorization|aadhaar|aadhar|ifsc|validthru)/;
 const KEY_QUALIFIERS = new Set(["api", "private", "secret", "access", "auth", "signing", "encryption", "client"]);
-const CODE_QUALIFIERS = new Set(["auth", "verification", "verify", "login", "security", "sign", "signin", "otp", "access", "reset", "confirmation"]);
+// a name that ends in "code" is a code a person types (sign-in, SMS, backup, recovery...) unless a word before it says it is an ordinary label
+const HARMLESS_CODE_WORDS = new Set([
+  "postal", "zip", "country", "currency", "language", "lang", "locale", "state", "area", "city", "coupon", "promo", "referral", "invite", "discount", "offer", "voucher", "hsn", "sac", "airport",
+  "region", "dial", "calling", "error", "status", "http", "response", "product", "item", "sku", "plan", "tax", "colour", "color", "channel", "branch", "property", "booking", "order", "invoice",
+  "receipt", "reference", "unit", "building", "room",
+]);
 const NUMBER_LAST = new Set(["number", "no", "num", "nr"]);
-const NUMBER_QUALIFIERS = new Set(["card", "account", "acct", "acc", "pan", "aadhaar", "aadhar", "passport", "document", "doc", "licence", "license", "id", "tax", "gst", "bank", "identity", "kyc", "ssn"]);
+const NUMBER_QUALIFIERS = new Set(["card", "account", "acct", "acc", "pan", "aadhaar", "aadhar", "passport", "document", "doc", "licence", "license", "id", "tax", "gst", "bank", "identity", "kyc", "ssn", "routing"]);
+const BANKISH = new Set(["bank", "beneficiary", "payout", "settlement", "fund"]);
 
 /** True when the name of a field says its value is a secret. `o.keep`: lower-case names that are safe in this context. */
 function isSecretKey(key, o = {}) {
   const w = words(key);
   if (!w.length) return false;
   if (o.keep && o.keep.has(String(key).toLowerCase())) return false;
-  if (w.some((x) => SECRET_WORDS.has(x))) return true;
+  if (w.some((x) => SECRET_WORDS.has(x) || /^c(?:vv|vc|cv)\d*$/.test(x))) return true;
+  if (SECRET_STEMS.test(String(key).toLowerCase().replace(/[^a-z0-9]/g, ""))) return true;
   const last = w[w.length - 1];
-  if (last === "key" && (w.length === 1 ? !!o.queryMode : w.some((x) => KEY_QUALIFIERS.has(x)))) return true;
-  if (last === "code" && (w.length === 1 ? o.hideCode !== false : w.slice(0, -1).some((x) => CODE_QUALIFIERS.has(x)))) return true;
+  if (w.includes("key") && (w.length === 1 || w.some((x) => KEY_QUALIFIERS.has(x)))) return true;
+  if (last === "code") {
+    if (w.length === 1) return o.hideCode !== false;
+    if (!w.slice(0, -1).some((x) => HARMLESS_CODE_WORDS.has(x))) return true;
+  }
   if (NUMBER_LAST.has(last) && w.slice(0, -1).some((x) => NUMBER_QUALIFIERS.has(x))) return true;
-  if (w[0] === "upi" && (w.length === 1 || (w.length === 2 && ["id", "address", "handle"].includes(w[1])))) return true;
+  if (["account", "acc", "acct"].includes(last) && w.some((x) => BANKISH.has(x))) return true;
+  if (w.includes("upi") && (w.length === 1 || ["id", "address", "handle", "vpa"].includes(last))) return true;
+  if (w.length === 1 && w[0] === "auth") return true;
   return false;
 }
 // a key that is not safe to use as a database field name or to copy onto an object
@@ -63,7 +77,7 @@ const UNSAFE_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const safeKey = (k) => String(k).replace(/[\u0000-\u001f.]/g, "_").replace(/^\$/, "_").slice(0, 60);
 
 // --- values ------------------------------------------------------------------
-const JWT = /^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/;
+const JWT = /^eyJ[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_=-]*$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const OBJECT_ID = /^[0-9a-f]{24}$/i;
 const TOKEN_LIKE = /^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_-]{32,}$/;
@@ -84,17 +98,40 @@ function luhn(digits) {
   return sum % 10 === 0;
 }
 
-const SENSITIVE_QUERY = (k) => isSecretKey(k, { queryMode: true });
-/** A link with the value of every secret-looking query parameter hidden. */
+const SENSITIVE_QUERY = (k) => isSecretKey(k, { queryMode: true }) || /^x-amz-(credential|security-token|signature)$/i.test(k);
+/** A link with every secret in it hidden: query parameters, the fragment, a user:password part and a token in the path. */
 function scrubUrl(value) {
   try {
     const u = new URL(value);
     let changed = false;
     for (const k of [...u.searchParams.keys()]) {
-      if (SENSITIVE_QUERY(k) || /^x-amz-(credential|security-token|signature)$/i.test(k)) {
+      if (SENSITIVE_QUERY(k)) {
         u.searchParams.set(k, HIDDEN);
         changed = true;
       }
+    }
+    if (u.username || u.password) {
+      u.username = HIDDEN;
+      u.password = "";
+      changed = true;
+    }
+    const fragment = u.hash.slice(1);
+    if (fragment.includes("=")) {
+      const params = new URLSearchParams(fragment); // #access_token=...&state=...
+      let any = false;
+      for (const k of [...params.keys()]) {
+        if (SENSITIVE_QUERY(k)) {
+          params.set(k, HIDDEN);
+          any = true;
+        }
+      }
+      if (any) {
+        u.hash = params.toString();
+        changed = true;
+      }
+    } else if (/^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_-]{20,}$/.test(fragment)) {
+      u.hash = HIDDEN;
+      changed = true;
     }
     const path = realPath(u.pathname); // a token in the path (an approval or reset link) is as secret as one in the query
     if (path !== u.pathname) {
@@ -107,21 +144,46 @@ function scrubUrl(value) {
   }
 }
 
-/** A text that may span lines (a mail): paragraphs kept, control characters gone, links without their secrets, bounded. */
+// A secret inside a sentence: the same things the whole-value checks catch, found anywhere in a text.
+const INLINE_BEARER = /\b(Bearer|Basic)\s+[A-Za-z0-9._~+\/=-]{8,}/gi;
+const INLINE_JWT = /eyJ[A-Za-z0-9_-]{5,}={0,2}\.[A-Za-z0-9_-]{5,}={0,2}\.[A-Za-z0-9_=-]*/g;
+const INLINE_PROVIDER_KEY = /\b(?:rzp_(?:live|test)_[A-Za-z0-9]{8,}|AKIA[0-9A-Z]{16}|(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}|gh[pousr]_[A-Za-z0-9]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{30,})\b/g;
+// "password is Hunter2!", "OTP: 123456": the value must contain a digit or a symbol, so "the token is expired" stays as it is
+const INLINE_PHRASE = /\b(password|passwd|pwd|passcode|otp|cvv|cvc|secret|token|api[ _-]?key|verification code|security code|login code|sign[- ]in code)(\s*(?:is|=|:)\s*)([^\s,;&]*[0-9!@#$%^*][^\s,;&]*)/gi;
+const INLINE_URL = /(?:https?|webcal):\/\/[^\s<>"')]+/gi;
+const INLINE_CARD = /(?<!\d)(?:\d[ \-.\u00a0\u200b]?){12,18}\d(?!\d)/g;
+const INLINE_LONG = /[A-Za-z0-9_-]{32,}/g;
+function inlineScrub(text) {
+  return text
+    .replace(INLINE_BEARER, "$1 [token]")
+    .replace(INLINE_JWT, "[token]")
+    .replace(INLINE_PROVIDER_KEY, "[token]")
+    .replace(INLINE_PHRASE, "$1$2[hidden]")
+    .replace(INLINE_URL, (url) => scrubUrl(url))
+    .replace(INLINE_CARD, (m) => {
+      const digits = m.replace(/\D/g, "");
+      return digits.length >= 13 && digits.length <= 19 && luhn(digits) ? "[card number]" : m;
+    })
+    .replace(INLINE_LONG, (m) => (UUID.test(m) || OBJECT_ID.test(m) || !TOKEN_LIKE.test(m) ? m : "[token]"));
+}
+
+/** A text that may span lines (a mail): paragraphs kept, control characters gone, secrets hidden, bounded. */
 function multiline(value, max) {
   if (value === undefined || value === null) return undefined;
-  const text = String(value)
-    .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]+/g, " ")
-    .replace(SEPARATORS, " ")
-    .replace(/https?:\/\/[^\s<>"')]+/gi, (url) => scrubUrl(url))
+  const text = inlineScrub(
+    String(value)
+      .slice(0, 20000) // a mail text is kept to a few KB: cut before anything scans it
+      .replace(/\r\n?/g, "\n")
+      .replace(/[\u0000-\u0009\u000b-\u001f\u007f-\u009f]+/g, " ")
+      .replace(SEPARATORS, " "),
+  )
     .replace(/[ \t]{2,}/g, " ")
     .replace(/\n{3,}/g, "\n\n")
     .trim();
   return text ? text.slice(0, max) : undefined;
 }
 
-/** A string value made safe: secrets replaced, then cleaned and bounded. */
+/** A string value made safe: secrets replaced (whole or inside a sentence), then cleaned and bounded. */
 function scrubString(value, max) {
   let truncated = false;
   if (value.length > 4096) {
@@ -140,8 +202,7 @@ function scrubString(value, max) {
   const data = DATA_URI.exec(trimmed);
   if (data) return `[data: ${data[1] || "unknown"}, ~${Math.max(1, Math.round((trimmed.length * 0.75) / 1024))} KB]`;
   if (!UUID.test(trimmed) && !OBJECT_ID.test(trimmed) && TOKEN_LIKE.test(trimmed)) return "[token]";
-  const text = /^https?:\/\//i.test(trimmed) ? scrubUrl(trimmed) : value;
-  const one = String(text).replace(CONTROL_CHARS, " ").replace(SEPARATORS, " ").replace(/ {2,}/g, " ").trim();
+  const one = inlineScrub(String(value)).replace(CONTROL_CHARS, " ").replace(SEPARATORS, " ").replace(/ {2,}/g, " ").trim();
   return one.length > max || truncated ? `${one.slice(0, max)}…` : one;
 }
 
@@ -165,13 +226,37 @@ const maskAccount = (value) => maskDigits(value, 5);
 // --- the walk ----------------------------------------------------------------
 const DEFAULTS = { maxString: 300, maxKeys: 40, maxItems: 20, maxDepth: 5 };
 
+// A string that is itself JSON (a double-encoded body: {"note":"{\\"password\\":\\"x\\"}"}) is read and scrubbed like the object it holds.
+function jsonString(value, o, depth, seen) {
+  if (value.length > 4096 || depth >= o.maxDepth) return undefined;
+  const s = value.trim();
+  const first = s[0];
+  const last = s[s.length - 1];
+  if (!((first === "{" && last === "}") || (first === "[" && last === "]"))) return undefined;
+  try {
+    const parsed = JSON.parse(s);
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const out = JSON.stringify(walk(parsed, o, depth + 1, seen));
+    return out.length > o.maxString ? `${out.slice(0, o.maxString)}…` : out;
+  } catch {
+    return undefined;
+  }
+}
+
 function walk(value, o, depth, seen) {
   if (value === null) return null;
   const t = typeof value;
-  if (t === "string") return scrubString(value, o.maxString);
-  if (t === "number") return Number.isFinite(value) ? value : null;
+  if (t === "string") {
+    const json = jsonString(value, o, depth, seen);
+    return json !== undefined ? json : scrubString(value, o.maxString);
+  }
+  if (t === "number") {
+    if (!Number.isFinite(value)) return null;
+    // a card number sent as a number (15 digits or more)
+    return Number.isInteger(value) && value >= 1e14 && value < 1e19 && luhn(String(value)) ? "[card number]" : value;
+  }
   if (t === "boolean") return value;
-  if (t === "bigint") return String(value);
+  if (t === "bigint") return scrubString(String(value), o.maxString);
   if (t !== "object") return undefined; // function, symbol, undefined: not data
   if (value instanceof Date) return Number.isFinite(value.getTime()) ? value.toISOString() : null;
   if (Buffer.isBuffer(value) || ArrayBuffer.isView(value)) return `[${value.byteLength} bytes]`;
@@ -187,12 +272,23 @@ function walk(value, o, depth, seen) {
       if (value.length > o.maxItems) out.push(`…+${value.length - o.maxItems} more`);
       return out;
     }
+    let keys;
+    try {
+      keys = Object.keys(value);
+    } catch {
+      return "[unreadable]"; // a Proxy or an exotic object that refuses to be listed
+    }
     const out = {};
-    const entries = Object.entries(value);
     let kept = 0;
-    for (const [rawKey, v] of entries) {
+    for (const rawKey of keys) {
       if (UNSAFE_KEYS.has(rawKey)) continue;
       if (kept >= o.maxKeys) break;
+      let v;
+      try {
+        v = value[rawKey];
+      } catch {
+        v = "[unreadable]"; // a getter that throws
+      }
       const lower = rawKey.toLowerCase();
       let next;
       if (o.mask && typeof v !== "object" && v !== null && v !== undefined) {
@@ -205,8 +301,20 @@ function walk(value, o, depth, seen) {
       if (next === undefined && o.cardOnly && o.cardOnly.parent === lower && v && typeof v === "object") {
         // a payment card: only what identifies the kind of card, never what could be used to pay
         next = {};
-        for (const [ck, cv] of Object.entries(v)) {
+        let cardKeys = [];
+        try {
+          cardKeys = Object.keys(v);
+        } catch {
+          /* unreadable: nothing is kept */
+        }
+        for (const ck of cardKeys) {
           if (UNSAFE_KEYS.has(ck)) continue;
+          let cv;
+          try {
+            cv = v[ck];
+          } catch {
+            cv = undefined;
+          }
           next[safeKey(ck)] = o.cardOnly.allow.has(ck.toLowerCase()) ? walk(cv, o, depth + 2, seen) : HIDDEN;
         }
       }
@@ -215,7 +323,7 @@ function walk(value, o, depth, seen) {
       out[safeKey(rawKey)] = next;
       kept += 1;
     }
-    if (entries.length > o.maxKeys) out["…"] = `${entries.length - o.maxKeys} more keys`;
+    if (keys.length > o.maxKeys) out["…"] = `${keys.length - o.maxKeys} more keys`;
     return out;
   } finally {
     seen.delete(value);
@@ -243,7 +351,8 @@ function scrubQuery(query) {
 }
 
 // Sign-in, payment, KYC and bank routes keep only the fields that say who or which record: never free text, never a number.
-const SENSITIVE_ROUTE = /(login|logout|register|signin|signup|otp|password|reset|forgot|verify|kyc|bank|payout|payment|razorpay|token|auth|card|upi|account|pan|aadhaar|identity|secret|credential|webhook)/i;
+// (calendarsync: an iCal feed URL is a capability link, whoever holds it can read the host's calendar)
+const SENSITIVE_ROUTE = /(login|logout|register|signin|signup|otp|password|reset|forgot|verify|kyc|bank|payout|payment|razorpay|token|auth|card|upi|account|pan|aadhaar|identity|secret|credential|webhook|calendarsync)/i;
 const SAFE_BODY_KEYS = new Set(["email", "firstname", "lastname", "name", "phone", "mobile", "bookingid", "propertyid", "orderid", "paymentid", "amount", "currency", "usertype", "role", "hostid", "userid", "type", "status"]);
 
 /**
@@ -276,7 +385,7 @@ function scrubWebhook(payload) {
     maxDepth: 7,
     mask: true,
     hideCode: false,
-    keep: new Set(["ifsc", "upi_transaction_id", "bank_transaction_id"]),
+    keep: new Set(["ifsc", "upi_transaction_id", "bank_transaction_id", "fund_account", "bank_account"]),
     cardOnly: { parent: "card", allow: new Set(["id", "entity", "last4", "network", "type", "issuer", "international", "emi", "sub_type"]) },
   });
   return cappedJson(out, 9000);
@@ -285,11 +394,12 @@ function scrubWebhook(payload) {
 // --- paths, links and headers --------------------------------------------------
 /** A URL path as it was asked for (ids kept), with no query string and no value that is a person's address or a secret. */
 function realPath(url) {
-  const path = String(url || "").split("?")[0].split("#")[0];
+  const path = String(url || "").slice(0, 2048).split("?")[0].split("#")[0]; // a path is cut before anything scans it
   const out = clean(
     path
       .split("/")
       .map((seg) => {
+        if (seg.length > 200) return ":long";
         if (OBJECT_ID.test(seg) || UUID.test(seg)) return seg;
         if (seg.includes("@")) return ":email";
         if (/^(?=.*\d)(?=.*[A-Za-z])[A-Za-z0-9_-]{20,}$/.test(seg)) return ":token";
@@ -323,8 +433,8 @@ function headersOf(req) {
     if (k === "referer") {
       const r = refererPath(Array.isArray(v) ? v[0] : v);
       if (r) out.referer = r;
-    } else if (HEADER_KEEP.has(k) || /^x-(app|client)-[a-z0-9-]{1,30}$/.test(k)) {
-      const c = clean(Array.isArray(v) ? v.join(", ") : v, 150);
+    } else if ((HEADER_KEEP.has(k) || /^x-(app|client)-[a-z0-9-]{1,30}$/.test(k)) && !isSecretKey(k)) {
+      const c = clean(scrubString(String(Array.isArray(v) ? v.join(", ") : v), 150), 150); // a value cannot carry a token either
       if (c) out[k] = c;
     }
   }

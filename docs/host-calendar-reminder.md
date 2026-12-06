@@ -66,11 +66,11 @@ Anti-goals (a failure even if it "works")
 | Piece | What |
 |---|---|
 | `services/calendarSync/attention.js` (new, pure) | `attentionOf(...)` turns one connection's states into `{ level, code, message, verified }`; `listingState(...)` folds a stay's connections. Levels, least to most urgent: `ok < wait < check < finish < fix`. |
-| `connections.js` | `states()` extracted from `serialize()` (same rules, one copy); every serialized connection gains `attention`; `list()` gains `onlyHere`; `rowCountsFor(ids)` generalises `rowCounts(id)`. |
+| `connections.js` | `states()` extracted from `serialize()` (same rules, one copy); every serialized connection gains `attention`; `list()` gains `onlyHere`; `rowCountsFor(propertyIds, now, connectionIds?)` generalises `rowCounts(id)`; a successful `connect()` ends the stay's acknowledgement. |
 | `services/calendarSync/reminder.js` (new) | `hostOverview({ actorId })`, `setOnlyHere(...)`. |
 | `models/CalendarSyncAck.js` (new) | `{ _id: <listing id>, hostId, at }`. `_id` is the listing id, so there is one row per stay by construction and no index to create (autoIndex is off in production). |
 | `GET /calendarSync/host/overview` | The signed-in host's stays in review or live with their state. Never a calendar URL, a feed link or a token. |
-| `POST /calendarSync/properties/:id/only-here` `{ onlyHere: boolean }` | Host only (an admin cannot attest for a host). 409 `HAS_CONNECTIONS` while a site is connected. Returns the panel data (same shape as the other POSTs). |
+| `POST /calendarSync/properties/:id/only-here` `{ onlyHere: boolean }` | Host only (an admin cannot attest for a host). 409 `HAS_CONNECTIONS` while a site is connected; 409 `LINK_IN_USE` while a named site (Airbnb, Booking.com, Agoda, Vrbo, MakeMyTrip) read a live Majestic link of the stay in the last 48 h (a disconnected site whose link is still on, or an old Majestic-only feed): the evidence contradicts the statement, stopping the link is the way out. Returns the panel data (same shape as the other POSTs). |
 
 Overview cost: 1 read of the host's stays (`host` index, newest 50) together with
 the cached (10 s) ops flag; then in parallel 1 read of their active connections
@@ -89,15 +89,15 @@ inbound side (a stale calendar must not hide an unfinished Majestic link). Withi
 | # | Situation | level / code | Shown |
 |---|---|---|---|
 | R1 | A booking overlaps a Majestic booking or another site's booking | fix / OVERLAP | yes |
-| R2 | Inbound `BROKEN` or `NEEDS_ATTENTION` (link reset, 5 failures, mass disappearance) | fix / BROKEN, NEEDS_ATTENTION | yes |
+| R2 | Inbound `BROKEN` or `NEEDS_ATTENTION` (link reset, 5 failures or 2 with a permanent error such as "not found", mass disappearance) | fix / BROKEN, NEEDS_ATTENTION | yes |
 | R3 | Inbound `STALE` (no good check for 3 h) | check / STALE (wait / PAUSED while Majestic's own sync is paused) | yes |
-| R4 | Inbound `PENDING` (first read under way) | wait / FIRST_CHECK | yes, soft |
+| R4 | Inbound `PENDING` (first read under way) | wait / FIRST_CHECK; check / FIRST_CHECK_LONG after 24 h (the read never happened) | yes, soft, then not |
 | R5 | Inbound `DEGRADED` (one failed check, retrying) | ok / RETRYING | no (transient; the panel shows it) |
 | R6 | Outbound `NOT_CONFIRMED` / `NOT_SET_UP` | finish / NOT_CONFIRMED | yes |
-| R7 | Outbound `OPENED` after the host confirmed and the link was requested after that | ok (not verified) / UNVERIFIED | no. Self-correcting: with no request for 12 h it becomes `QUIET` (R9) |
+| R7 | Outbound `OPENED` after the host confirmed and the link was requested after that | ok (not verified) / UNVERIFIED | no. Self-correcting, with a known window: whatever opened the link last counts, so a host opening it in their own browser keeps this quiet for up to 12 h after that visit; with no request for 12 h it becomes `QUIET` (R9) |
 | R8 | Outbound `WAITING` for under 24 h since the host confirmed | wait / WAITING | yes, soft |
 | R9 | Outbound `WAITING` 24 h or more, `OPENED` without confirmation, `QUIET` | check / WAITING_LONG, OPENED, QUIET | yes |
-| R10 | Outbound `ACTIVE`, inbound `HEALTHY` or `PARTIAL` | ok (verified when `HEALTHY`) | no |
+| R10 | Outbound `ACTIVE`, inbound `HEALTHY` or `PARTIAL` | ok; verified only when both sides are proven (`HEALTHY` and `ACTIVE`) | no |
 
 Per stay (`listingState`): no active connection -> `ONLY_HERE` if acked, else
 `SETUP`; otherwise the most urgent connection (`FIX > FINISH > CHECK > WAIT`), or
@@ -150,7 +150,9 @@ cannot "fix" it away and a reminder that cannot end is a bug.
 ## 6. Calls I made (the owner can change these)
 
 * Reminder statuses: `processing` and `active`.
-* R7: an unnamed requester after the host's confirmation counts as set up (never a false "verified").
+* R7: an unnamed requester after the host's confirmation counts as set up (never a false "verified"). The price: if the other site stopped reading the link and the host then opens it in a browser, the "check" stays quiet for up to 12 h. The alternative (nagging for ever when an OTA never names itself) was judged worse.
+* The panel's per-connection pill keeps its stricter rule (only a requester that names itself is "Protected"), so it can say "Partly protected" while the reminder is already quiet (R5, R7, PARTIAL). The reminder never nags where the panel says "Protected".
+* "Only on Majestic" is refused (409 `LINK_IN_USE`) while a named site read the stay's Majestic link in the last 48 h, because the system then holds evidence against the statement.
 * R5: a single failed check does not raise the banner.
 * The inbox shows no banner.
 * Support = the existing Support Center page (phone numbers there are not
@@ -169,7 +171,9 @@ then the server PR. The new collection can stay or be dropped; nothing else read
 
 ## 9. Known limits and follow-ups
 
-* More than 50 stays: the reminder covers the newest 50 (the calendar page picker has the same cap).
+* More than 50 stays: the reminder covers the newest 50 and `needsAction` counts only those (the calendar page picker has the same cap; a host with that many stays is a property manager who likely uses a channel manager).
+* Cost: the overview's aggregate of imported rows has no date-bounded index (`checkOut`); it is narrowed by connection id and is the same kind of read the panel already does per stay. If hosts accumulate years of past imported rows, check it with `explain` on production data before adding an index through the migration script.
+* Stays with `host: null` (e-mail only, legacy) are outside the host's own portfolio everywhere (`ownedListingsFilter` allows them for admins only) and so outside the reminder.
 * An OTA that never requests the link stays at "check" after 24 h or "quiet" after 12 h; support can help.
 * The admin Calendar sync page does not list stays without any connection (a follow-up if wanted).
 * The Support Center page shows `+91 88306 27337` but its call button dials `+91 83699 95283`, and the host

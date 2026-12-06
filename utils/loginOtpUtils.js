@@ -1,103 +1,35 @@
-// utils/otpUtils.js
-const axios = require("axios");
+// utils/loginOtpUtils.js: login codes for guests, hosts and admins. The mail
+// itself is sent by utils/sendEmail.js deliver() (platform email switch, timeout, email log).
 require("dotenv").config();
-const { isUndeliverable, skipUndeliverable } = require("./sendEmail");
+const { deliver, DEFAULT_SENDER } = require("./sendEmail");
 
-// Configuration constants
-const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
-const DEFAULT_SENDER = {
-  name: process.env.EMAIL_SENDER_NAME || "Majestic Escape",
-  email: process.env.EMAIL_SENDER_ADDRESS || "notify@majesticescape.in",
-};
-
-async function sendOTPEmail(recipientEmail, firstName, otp) {
-  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
-  // Prepare the request payload for Brevo API
-  const requestPayload = {
-    sender: DEFAULT_SENDER,
-    to: [{ email: recipientEmail }],
-    templateId: parseInt(process.env.LOGIN_OTP_TEMPLATE_ID),
-    params: {
-      firstName: firstName,
-      otp: otp,
-    },
-  };
-
-  try {
-    // Make API request to Brevo
-    const response = await axios.post(BREVO_API_URL, requestPayload, {
-      headers: {
-        accept: "application/json",
-        "api-key": process.env.BREVO_API_KEY,
-        "content-type": "application/json",
+// kind "code" = a guest or host (the platform email switch may pause it);
+// "admin_code" = an admin account's code, which the switch never blocks.
+function sendCodeMail(recipientEmail, firstName, otp, kind) {
+  const templateId = parseInt(process.env.LOGIN_OTP_TEMPLATE_ID);
+  return deliver({
+    to: recipientEmail,
+    kind,
+    templateId,
+    payload: {
+      sender: DEFAULT_SENDER,
+      to: [{ email: recipientEmail }],
+      templateId,
+      params: {
+        firstName: firstName,
+        otp: otp,
       },
-    });
+    },
+    errorPrefix: "Failed to send OTP email",
+  });
+}
 
-    console.log("Email sent successfully:", {
-      messageId: response.data.messageId,
-      recipient: recipientEmail,
-    });
-
-    return response.data;
-  } catch (error) {
-    // Enhanced error logging
-    console.error("Error sending email:", {
-      status: error.response?.status,
-      message: error.response?.data?.message || error.message,
-      recipient: recipientEmail,
-    });
-
-    throw new Error(
-      `Failed to send OTP email: ${
-        error.response?.data?.message || error.message
-      }`
-    );
-  }
+async function sendOTPEmail(recipientEmail, firstName, otp, { admin = false } = {}) {
+  return sendCodeMail(recipientEmail, firstName, otp, admin ? "admin_code" : "code");
 }
 
 async function sendAdminOTPEmail(recipientEmail, firstName, otp) {
-  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
-  // Prepare the request payload for Brevo API
-  const requestPayload = {
-    sender: DEFAULT_SENDER,
-    to: [{ email: recipientEmail }],
-    templateId: parseInt(process.env.LOGIN_OTP_TEMPLATE_ID),
-    params: {
-      firstName: firstName,
-      otp: otp,
-    },
-  };
-
-  try {
-    // Make API request to Brevo
-    const response = await axios.post(BREVO_API_URL, requestPayload, {
-      headers: {
-        accept: "application/json",
-        "api-key": process.env.BREVO_API_KEY,
-        "content-type": "application/json",
-      },
-    });
-
-    console.log("Email sent successfully:", {
-      messageId: response.data.messageId,
-      recipient: recipientEmail,
-    });
-
-    return response.data;
-  } catch (error) {
-    // Enhanced error logging
-    console.error("Error sending email:", {
-      status: error.response?.status,
-      message: error.response?.data?.message || error.message,
-      recipient: recipientEmail,
-    });
-
-    throw new Error(
-      `Failed to send OTP email: ${
-        error.response?.data?.message || error.message
-      }`
-    );
-  }
+  return sendCodeMail(recipientEmail, firstName, otp, "admin_code");
 }
 
 // A login code: unpredictable (crypto), 6 digits.
@@ -112,7 +44,9 @@ const sendOTPSMS = async (phoneNumber, otp) => {
   return Promise.resolve(true);
 };
 
-const sendOTP = async (recipient, otp, firstName, type = "email") => {
+// admin: true when an admin account is signing in (the admin portal sends
+// admin: true to POST /login/request-otp): that code is never paused.
+const sendOTP = async (recipient, otp, firstName, type = "email", { admin = false } = {}) => {
   if (process.env.NEXT_PUBLIC_ENV === "dev") {
     console.log("Sending OTP:", { type, recipient, firstName, otp });
   }
@@ -124,7 +58,7 @@ const sendOTP = async (recipient, otp, firstName, type = "email") => {
 
     // Send OTP based on delivery type
     if (type === "email") {
-      return await sendOTPEmail(recipient, firstName, otp);
+      return await sendOTPEmail(recipient, firstName, otp, { admin });
     } else if (type === "sms") {
       return await sendOTPSMS(recipient, otp);
     } else {
@@ -145,33 +79,7 @@ const sendAdminLoginOtp = async (
   otp,
   firstName = "Admin",
   type = "email"
-) => {
-  if (process.env.NEXT_PUBLIC_ENV === "dev") {
-    console.log("Sending OTP:", { type, recipient, firstName, otp });
-  }
-  try {
-    // Validate OTP format
-    if (!otp || otp.length !== 6) {
-      throw new Error("Invalid OTP format");
-    }
-
-    // Send OTP based on delivery type
-    if (type === "email") {
-      return await sendOTPEmail(recipient, firstName, otp);
-    } else if (type === "sms") {
-      return await sendOTPSMS(recipient, otp);
-    } else {
-      throw new Error("Invalid OTP delivery type");
-    }
-  } catch (error) {
-    console.error("Error in sendOTP:", {
-      type,
-      recipient,
-      error: error.message,
-    });
-    throw error;
-  }
-};
+) => sendOTP(recipient, otp, firstName, type, { admin: true });
 
 module.exports = {
   generateOTP,

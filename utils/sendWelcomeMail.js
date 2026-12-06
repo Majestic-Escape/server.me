@@ -1,100 +1,32 @@
-// utils/otpUtils.js
-const axios = require("axios");
-const { sendEmail } = require("./sendEmail");
+// utils/sendWelcomeMail.js: the welcome mail (and, while the host commission
+// offer runs, the offer mail). Both are sent by utils/sendEmail.js deliver()
+// (platform email switch, timeout, email log).
 require("dotenv").config();
-const { isUndeliverable, skipUndeliverable } = require("./sendEmail");
+const { deliver, DEFAULT_SENDER } = require("./sendEmail");
 
-// Configuration constants
-const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
-const DEFAULT_SENDER = {
-  name: process.env.EMAIL_SENDER_NAME || "Majestic Escape",
-  email: process.env.EMAIL_SENDER_ADDRESS || "notify@majesticescape.in",
-};
+const templateMail = (recipientEmail, firstName, templateId) =>
+  deliver({
+    to: recipientEmail,
+    kind: "template",
+    templateId,
+    payload: {
+      sender: DEFAULT_SENDER,
+      to: [{ email: recipientEmail }],
+      templateId,
+      params: {
+        firstName: firstName,
+      },
+    },
+    errorPrefix: "Failed to send OTP email",
+  });
 
 async function sendWelcomeMail(recipientEmail, firstName) {
-  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
-  // Prepare the request payload for Brevo API
   const offer = process.env.HOST_COMMISSION_OFFER.trim() === "true";
-  let requestPayload;
-  let requestOfferPayload;
+  const response = await templateMail(recipientEmail, firstName, parseInt(process.env.WELCOME_MAIL_TEMPLATE_ID));
   if (offer) {
-    requestPayload = {
-      sender: DEFAULT_SENDER,
-      to: [{ email: recipientEmail }],
-      templateId: parseInt(process.env.WELCOME_MAIL_TEMPLATE_ID),
-      params: {
-        firstName: firstName,
-        // header: process.env.WELCOME_MESSAGE_HEADER,
-        // body: process.env.WELCOME_MESSAGE_BODY,
-        // bottom: process.env.WELCOME_MESSAGE_BOTTOM,
-        // otp: otp
-      },
-    };
-    requestOfferPayload = {
-      sender: DEFAULT_SENDER,
-      to: [{ email: recipientEmail }],
-      templateId: parseInt(process.env.OFFER_MAIL_TEMPLATE_ID),
-      params: {
-        firstName: firstName,
-        // header: process.env.WELCOME_MESSAGE_HEADER,
-        // body: process.env.WELCOME_MESSAGE_BODY,
-        // bottom: process.env.WELCOME_MESSAGE_BOTTOM,
-        // otp: otp
-      },
-    };
-  } else {
-    requestPayload = {
-      sender: DEFAULT_SENDER,
-      to: [{ email: recipientEmail }],
-      templateId: parseInt(process.env.WELCOME_MAIL_TEMPLATE_ID),
-      params: {
-        firstName: firstName,
-        // header: process.env.WELCOME_MESSAGE_HEADER,
-        // body: process.env.WELCOME_MESSAGE_BODY,
-        // bottom: process.env.WELCOME_MESSAGE_BOTTOM,
-        // otp: otp
-      },
-    };
+    await templateMail(recipientEmail, firstName, parseInt(process.env.OFFER_MAIL_TEMPLATE_ID));
   }
-  try {
-    // Make API request to Brevo
-    const response = await axios.post(BREVO_API_URL, requestPayload, {
-      headers: {
-        accept: "application/json",
-        "api-key": process.env.BREVO_API_KEY,
-        "content-type": "application/json",
-      },
-    });
-    if (offer) {
-      const offer = await axios.post(BREVO_API_URL, requestOfferPayload, {
-        headers: {
-          accept: "application/json",
-          "api-key": process.env.BREVO_API_KEY,
-          "content-type": "application/json",
-        },
-      });
-    }
-
-    console.log("Email sent successfully:", {
-      messageId: response.data.messageId,
-      recipient: recipientEmail,
-    });
-
-    return response.data;
-  } catch (error) {
-    // Enhanced error logging
-    console.error("Error sending email:", {
-      status: error.response?.status,
-      message: error.response?.data?.message || error.message,
-      recipient: recipientEmail,
-    });
-
-    throw new Error(
-      `Failed to send OTP email: ${
-        error.response?.data?.message || error.message
-      }`
-    );
-  }
+  return response;
 }
 
 module.exports = {

@@ -214,6 +214,66 @@ async function main() {
         const signature = crypto.createHmac("sha256", process.env.RAZORPAY_KEY_SECRET).update(`${order.id}|${id}`).digest("hex");
         return res.end(JSON.stringify({ razorpay_payment_id: id, razorpay_order_id: order.id, razorpay_signature: signature, amount: order.amount }));
       }
+      // /seed-logs — varied rows for the admin Logs screens (API requests, webhooks, emails, audit),
+      // including hostile strings the UI must show as plain text. Rows are tagged qa:true and replaced on each call.
+      if (req.url === "/seed-logs") {
+        const ms = (n) => Date.now() - n;
+        const MIN = 60 * 1000, HOUR = 60 * MIN, DAY = 24 * HOUR;
+        const qa = (rows) => rows.map((r) => ({ ...r, qa: true }));
+        const A = require("../../models/ApiRequestLog"), W = require("../../models/WebhookLog"), E = require("../../models/EmailLog"), L = require("../../models/AdminAuditLog");
+        await Promise.all([A, W, E].map((M) => M.collection.deleteMany({ qa: true })));
+        await L.collection.deleteMany({ qa: true });
+        const routes = [["GET", "/api/v1/properties/search-properties", 200], ["GET", "/api/v1/site/sections", 200], ["POST", "/api/v1/booking/", 201], ["POST", "/api/v1/login/request-otp", 200], ["PATCH", "/api/v1/guests/ban/:id", 200], ["GET", "/api/v1/booking/check-dates/:id", 200], ["POST", "/api/v1/payment/create-order", 400], ["GET", "/api/v1/admin/me", 401], ["POST", "/api/v1/payment/verify-payment", 500], ["GET", "/api/v1/guests/", 403]];
+        const reqs = [];
+        for (let i = 0; i < 70; i++) {
+          const [method, route, status] = routes[i % routes.length];
+          reqs.push({ at: new Date(ms(i * 7 * MIN + 30000)), method, route, status, ms: [8, 22, 41, 130, 380, 1900, 2600][i % 7], ip: i % 5 === 0 ? "2001:db8:abcd:12::/64" : `198.51.100.${(i % 40) + 1}`, internal: i % 9 === 0, ua: i % 11 === 0 ? "<script>alert('xss')</script> Mozilla/5.0" : "Mozilla/5.0 (Linux; Android 14) Chrome/130", actorKind: ["anonymous", "user", "admin"][i % 3], actorId: i % 3 ? "64b0000000000000000000" + String(10 + i).slice(-2) : undefined, ...(status >= 400 ? { code: ["INVALID_FIELDS", "AUTH_TOKEN_EXPIRED", "SERVER_ERROR", "FORBIDDEN"][i % 4] } : {}) });
+        }
+        reqs.push({ at: new Date(ms(40 * 1000)), method: "GET", route: "/api/v1/<img src=x onerror=alert(1)>/" + "a/".repeat(40), status: 404, ms: 3, ip: "192.0.2.77", internal: false, ua: "sqlmap/1.7", actorKind: "anonymous" });
+        reqs.push({ at: new Date(ms(3 * DAY)), method: "GET", route: "/api/v1/site/sections", status: 200, ms: 9, ip: "198.51.100.9", internal: false, ua: "old", actorKind: "anonymous" });
+        await A.collection.insertMany(qa(reqs));
+        const hook = (i, over) => ({ at: new Date(ms(i * 13 * MIN + 20000)), provider: "razorpay", signature: "valid", httpStatus: 200, ms: 25, bodyBytes: 900, ...over });
+        await W.collection.insertMany(qa([
+          hook(1, { event: "payment.captured", eventId: "evt_qa_1", outcome: "processed", orderId: "order_QA1", paymentId: "pay_QA1", amount: 2340000, currency: "INR", summary: { payment: { id: "pay_QA1", order_id: "order_QA1", amount: 2340000, currency: "INR", status: "captured", method: "upi" } } }),
+          hook(2, { event: "payment.captured", eventId: "evt_qa_1", outcome: "duplicate", orderId: "order_QA1", paymentId: "pay_QA1", amount: 2340000, currency: "INR" }),
+          hook(3, { event: "order.paid", outcome: "processed", orderId: "order_QA2", paymentId: "pay_QA2", amount: 980000, currency: "INR" }),
+          hook(4, { event: "payment.captured", outcome: "ignored_unknown_order", orderId: "order_other", paymentId: "pay_other", amount: 150000, currency: "INR" }),
+          hook(5, { event: "payout.processed", outcome: "processed", payoutId: "pout_QA1", amount: 880000, currency: "INR", summary: { payout: { id: "pout_QA1", amount: 880000, currency: "INR", status: "processed", utr: "UTRQA123456", mode: "IMPS" } } }),
+          hook(6, { event: "payout.rejected", outcome: "no_match", payoutId: "pout_unknown", amount: 100, currency: "INR" }),
+          hook(7, { event: "payment.captured", outcome: "refused", orderId: "order_QA3", paymentId: "pay_QA3", amount: 100, currency: "INR" }),
+          hook(8, { event: "payment.captured", outcome: "error", httpStatus: 500, orderId: "order_QA4", paymentId: "pay_QA4", amount: 500000, currency: "INR", error: "connection to the database timed out" }),
+          hook(9, { signature: "invalid", outcome: "rejected_signature", httpStatus: 400, bodyBytes: 4096, ip: "192.0.2.78" }),
+          hook(10, { event: "refund.created", outcome: "ignored_event", amount: 100, currency: "INR" }),
+          hook(11, { event: "payment.captured", outcome: "late_capture", orderId: "order_QA5", paymentId: "pay_QA5", amount: 3300000, currency: "INR" }),
+          hook(24 * 6, { event: "payment.captured", outcome: "processed", orderId: "order_old", paymentId: "pay_old", amount: 100, currency: "INR" }),
+        ]));
+        const mail = (i, over) => ({ at: new Date(ms(i * 9 * MIN + 15000)), kind: "template", status: "sent", ms: 240, ...over });
+        await E.collection.insertMany(qa([
+          mail(1, { to: "asha.kulkarni@gmail.com", templateId: 35, messageId: "<202612061030.1@smtp-relay.mailin.fr>", httpStatus: 201 }),
+          mail(2, { to: "host.hana@example.com", templateId: 34, messageId: "<202612061030.2@smtp-relay.mailin.fr>", httpStatus: 201, attachments: 1 }),
+          mail(3, { to: "ops@majesticescape.in", kind: "notification", subject: "Action needed: payment pay_QA4 could not be recorded", messageId: "<202612061030.3@smtp-relay.mailin.fr>", httpStatus: 201 }),
+          mail(4, { to: "ben@example.com", kind: "notification", subject: "<b>bold</b> Payout update", status: "failed", httpStatus: 400, error: "Key not found", ms: 120 }),
+          mail(5, { to: "newguest@gmail.com", kind: "code", templateId: 11, messageId: "<202612061030.5@smtp-relay.mailin.fr>", httpStatus: 201 }),
+          mail(6, { to: "someone@gmail.com", kind: "code", status: "blocked", reason: "codes_off", ms: 1 }),
+          mail(7, { to: "cara@example.com", templateId: 9, status: "blocked", reason: "emails_off", ms: 1 }),
+          mail(8, { to: "a9stg-test@test.invalid", kind: "template", templateId: 8, status: "skipped", reason: "test_address", ms: 0 }),
+          mail(9, { to: "admin@majesticescape.in", kind: "admin_code", templateId: 10, messageId: "<202612061030.9@smtp-relay.mailin.fr>", httpStatus: 201 }),
+          mail(10, { to: "a-very-long-email-address-for-a-guest-with-a-very-long-name-and-tags+reservations@subdomain.example-hotels-and-resorts.co.in", templateId: 42, messageId: "<m>", httpStatus: 201 }),
+          mail(11, { to: "timeout@example.com", templateId: 8, status: "failed", error: "timeout of 15000ms exceeded", ms: 15000 }),
+          ...Array.from({ length: 24 }, (_, i) => mail(12 + i, { to: `guest${i}@example.com`, templateId: 8 + (i % 6), messageId: `<m${i}@brevo>`, httpStatus: 201 })),
+        ]));
+        const audit = (i, over) => ({ createdAt: new Date(ms(i * 25 * MIN + 10000)), actorKind: "admin", ...over });
+        await L.collection.insertMany(qa([
+          audit(1, { actorId: ADMIN._id, action: "email.control.update", targetType: "SiteSetting", targetKey: "email_control", details: { before: { enabled: true, keepSignInCodes: true }, after: { enabled: false, keepSignInCodes: true } } }),
+          audit(2, { actorId: ADMIN._id, action: "site.sections.update", targetType: "SiteSetting", targetKey: "site_sections", details: { before: { experiences: true, services: false }, after: { experiences: false, services: false } } }),
+          audit(3, { actorKind: "system", action: "site.hero.draft_expire", targetType: "SiteSetting", targetKey: "home_hero", details: {} }),
+          audit(4, { actorId: ADMIN._id, action: "user.rename", targetType: "User", targetId: GUEST._id, details: { before: "Old Name", after: "New Name" } }),
+          audit(5, { actorId: new mongoose.Types.ObjectId("64b0000000000000000000aa"), action: "listing.delete", targetType: "ListingProperty", targetId: new mongoose.Types.ObjectId("64b0000000000000000000bb"), details: { title: "<i>QA</i> Villa" } }),
+          audit(6, { actorId: ADMIN._id, action: "kyc.document.view", targetType: "User", targetId: HOST._id, details: {} }),
+          audit(24 * 9, { actorId: ADMIN._id, action: "refund.retried", targetType: "Payment", targetId: new mongoose.Types.ObjectId(), details: { amountPaise: 5760 } }),
+        ]));
+        return res.end(JSON.stringify({ ok: true, requests: reqs.length }));
+      }
       // /seed-admin-lists?n=30 — extra guests / listings / bookings / payments /
       // reviews so the admin tables cross page boundaries (idempotent: rows are
       // tagged "QA List"; a second call adds nothing).

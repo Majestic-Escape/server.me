@@ -621,6 +621,8 @@ async function blockForNight(propertyId, day) {
 async function openNight(block, day) {
   const nights = inventory.nightsBetween(block.checkIn, block.checkOut);
   const t = day.getTime();
+  // A tap that split this block after it was looked up took the night: the caller looks again.
+  if (!nights.some((n) => n.getTime() === t)) return { code: "BLOCK_CHANGED" };
   const before = nights.filter((n) => n.getTime() < t);
   const after = nights.filter((n) => n.getTime() > t);
   const nextDay = new Date(t + inventory.DAY_MS);
@@ -658,9 +660,11 @@ async function openNight(block, day) {
   }
   // 2. Release the night (handed to a connected calendar's booking if one still covers it).
   await inventory.releaseNights(block._id, { keep: before });
-  // 3. The block now ends where the opened night began (or is gone).
-  if (before.length) await Booking.updateOne({ _id: block._id, status: { $nin: TERMINAL } }, { $set: { checkOut: day, nights: before.length, updatedAt: new Date() } });
-  else await Booking.updateOne({ _id: block._id, status: { $nin: TERMINAL } }, { $set: { status: "cancelled", closedReason: "host_unblocked", closedAt: new Date(), updatedAt: new Date() } });
+  // 3. The block now ends where the opened night began (or is gone), but only if it still ends where step 1 left it:
+  //    a tap that split it again meanwhile owns the nights it took, and this older read must not stretch the block back over them.
+  const asLeft = { _id: block._id, status: { $nin: TERMINAL }, checkOut: after.length ? nextDay : block.checkOut };
+  if (before.length) await Booking.updateOne(asLeft, { $set: { checkOut: day, nights: before.length, updatedAt: new Date() } });
+  else await Booking.updateOne(asLeft, { $set: { status: "cancelled", closedReason: "host_unblocked", closedAt: new Date(), updatedAt: new Date() } });
   return null;
 }
 

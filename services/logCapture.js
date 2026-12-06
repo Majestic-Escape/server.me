@@ -183,6 +183,14 @@ function multiline(value, max) {
   return text ? text.slice(0, max) : undefined;
 }
 
+/** A bounded one-line text with secrets replaced, for a message that may echo what a person sent (an error, an answer). */
+function cleanSecret(value, max) {
+  const c = clean(value, max * 3);
+  if (c === undefined) return undefined;
+  const out = scrubString(c, max);
+  return out.length > max ? out.slice(0, max) : out;
+}
+
 /** A string value made safe: secrets replaced (whole or inside a sentence), then cleaned and bounded. */
 function scrubString(value, max) {
   let truncated = false;
@@ -447,6 +455,7 @@ module.exports = {
   finite,
   compact,
   multiline,
+  cleanSecret,
   isSecretKey,
   scrub,
   scrubString,

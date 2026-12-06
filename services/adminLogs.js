@@ -78,10 +78,9 @@ function statusFilter(v) {
 async function peopleIdsMatching(search) {
   // an address, an id or a path is not a name: do not scan the people for it
   if (search.length < 3 || isObjectId(search) || search.startsWith("/") || /^(?=.*[0-9:.])[0-9a-f:.]+$/i.test(search)) return [];
-  const parts = search.split(/\s+/).filter(Boolean);
-  const or = parts.length > 1
-    ? [{ firstName: searchRegex(parts[0]), lastName: searchRegex(parts.slice(1).join(" ")) }, { email: searchRegex(search) }]
-    : [{ email: searchRegex(search) }, { firstName: searchRegex(search) }, { lastName: searchRegex(search) }];
+  // every word must be a start or an end of a name (either way round), or the whole text is part of an e-mail
+  const names = search.split(/\s+/).filter(Boolean).slice(0, 4).map((w) => ({ $or: [{ firstName: searchRegex(w) }, { lastName: searchRegex(w) }] }));
+  const or = [{ email: searchRegex(search) }, names.length > 1 ? { $and: names } : names[0]];
   const [users, admins] = await Promise.all([
     User.find({ $or: or }).select("_id").limit(25).maxTimeMS(3000).lean(),
     Admin.find({ $or: or }).select("_id").limit(25).maxTimeMS(3000).lean(),
@@ -182,8 +181,8 @@ async function runList(Model, query, { filter, sortable, projection, shape }) {
   const limit = page.limit > 0 ? page.limit : 20;
   const skip = (page.page - 1) * limit;
   const [total, rows] = await Promise.all([
-    Model.countDocuments(filter),
-    Model.find(filter, projection).sort(page.sort).skip(skip).limit(limit).lean(),
+    Model.countDocuments(filter).maxTimeMS(10000), // a slow scan on the free tier fails the one request instead of hanging
+    Model.find(filter, projection).sort(page.sort).skip(skip).limit(limit).maxTimeMS(10000).lean(),
   ]);
   return { success: true, data: shape ? await shape(rows) : rows, ...listMeta({ page: page.page, limit, total, sortKey: page.sortKey }) };
 }

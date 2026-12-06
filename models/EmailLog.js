@@ -35,6 +35,7 @@ const emailLogSchema = new mongoose.Schema(
   { versionKey: false, collection: "emaillogs" },
 );
 
+emailLogSchema.index({ rid: 1 }, { name: "rid", sparse: true }); // opening a record finds the rows of the same API call by this id
 emailLogSchema.index({ at: 1 }, { name: "ttl", expireAfterSeconds: ttlSeconds.emails });
 
 module.exports = mongoose.model("EmailLog", emailLogSchema);

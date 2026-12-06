@@ -403,3 +403,8 @@ test("a search that is an address, an id or a path does not scan the people; a n
     User.find = real;
   }
 });
+
+test("a person is found by words in any order: first and last name, either way round, or part of the e-mail", async () => {
+  for (const q of ["Olivia Owner", "Owner Olivia", "olivia@example", "owner olivia"]) assert.equal((await get(`/requests?q=${encodeURIComponent(q)}`)).body.total, 1, q);
+  assert.equal((await get("/requests?q=Olivia%20Nobody")).body.total, 0, "every word must match");
+});

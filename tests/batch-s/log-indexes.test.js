@@ -77,3 +77,12 @@ test("rows really expire: the TTL index removes a row older than its lifetime", 
   assert.equal(left, 1, "the old row was deleted by MongoDB itself");
   assert.equal((await coll.findOne()).to, "new@example.com");
 });
+
+test("the id of the API request is indexed on every log, so opening a record does not scan the collection", async () => {
+  await opsLog().ensureIndexes();
+  for (const name of ["apirequestlogs", "emaillogs", "webhooklogs", "adminauditlogs"]) {
+    const rid = (await indexes(name)).find((i) => JSON.stringify(i.key) === JSON.stringify({ rid: 1 }));
+    assert.ok(rid, `${name} has an index on rid`);
+    assert.equal(rid.sparse, true, `${name}: rows without a request id are not indexed`);
+  }
+});

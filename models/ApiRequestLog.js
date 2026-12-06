@@ -43,6 +43,7 @@ const apiRequestLogSchema = new mongoose.Schema(
   { versionKey: false, collection: "apirequestlogs" },
 );
 
+apiRequestLogSchema.index({ rid: 1 }, { name: "rid", sparse: true }); // opening a record finds the rows of the same API call by this id
 apiRequestLogSchema.index({ at: 1 }, { name: "ttl", expireAfterSeconds: ttlSeconds.requests });
 
 module.exports = mongoose.model("ApiRequestLog", apiRequestLogSchema);

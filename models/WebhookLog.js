@@ -42,6 +42,7 @@ const webhookLogSchema = new mongoose.Schema(
   { versionKey: false, collection: "webhooklogs" },
 );
 
+webhookLogSchema.index({ rid: 1 }, { name: "rid", sparse: true }); // opening a record finds the rows of the same API call by this id
 webhookLogSchema.index({ at: 1 }, { name: "ttl", expireAfterSeconds: ttlSeconds.webhooks });
 
 const WebhookLog = mongoose.model("WebhookLog", webhookLogSchema);

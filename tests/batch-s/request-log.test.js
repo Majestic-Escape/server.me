@@ -301,3 +301,15 @@ test("a bug inside the logger cannot change a response", async () => {
     opsLog().logRequest = real;
   }
 });
+
+test("what the server answered or threw is cleaned like the rest: a message that echoes a secret never keeps it", async () => {
+  opsLog().logRequest({
+    method: "POST", route: "/x", status: 500, ms: 1, ip: uniqueIp(),
+    detail: () => ({ message: "Invalid code. Your OTP is 482913, card 4111 1111 1111 1111, Bearer abcdef1234567890XYZ", err: { name: "E", message: "E11000 duplicate key; token: eyJhbGciOiJIUzI1NiJ9.eyJhIjoiYiJ9.c2lnbmF0dXJl", stack: ["at x (./a.js:1:1)"] } }),
+  });
+  const [row] = await rows();
+  assert.ok(!/482913|4111|abcdef1234567890XYZ/.test(row.message), row.message);
+  assert.ok(row.message.includes("OTP is [hidden]"), row.message);
+  assert.ok(!/eyJ/.test(row.err.message), row.err.message);
+  assert.equal(row.err.stack[0], "at x (./a.js:1:1)");
+});

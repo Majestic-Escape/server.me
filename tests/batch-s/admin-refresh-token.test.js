@@ -134,5 +134,6 @@ test("renewing writes nothing and is never cached", async () => {
   const res = await fetch(`${h.baseUrl()}/admin/refresh-token`, { method: "POST", headers: { authorization: `Bearer ${aged(ADMIN, 2)}` } });
   assert.equal(res.status, 200);
   assert.match(res.headers.get("cache-control") || "", /no-store/);
+  await res.arrayBuffer(); // drain the body so the connection is released
   assert.equal(await AdminAuditLog.countDocuments(), before);
 });

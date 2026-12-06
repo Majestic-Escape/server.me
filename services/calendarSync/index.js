@@ -9,6 +9,7 @@ const engine = require("./engine");
 const prebook = require("./prebook");
 const connections = require("./connections");
 const exportFeed = require("./exportFeed");
+const reminder = require("./reminder");
 const health = require("./health");
 const { background } = require("./util");
 
@@ -133,4 +134,5 @@ module.exports = {
   startTicker: engine.startTicker,
   connections,
   exportFeed,
+  reminder,
 };

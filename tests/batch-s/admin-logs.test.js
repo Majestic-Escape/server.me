@@ -1,5 +1,6 @@
 // The admin log viewers: GET /admin/logs/{summary,requests,webhooks,emails,audit}
-// and /admin/logs/webhooks/:id. Admin only, paged / sorted / filtered by the
+// and the full record of one row: /admin/logs/{requests,webhooks,emails,audit}/:id (what, where,
+// how, when, who, result, and the rows that belong to the same API call). Admin only, paged / sorted / filtered by the
 // shared list contract (utils/listQuery.js), every filter value validated, no
 // operator or pattern from the query ever reaches the database. Node's test
 // runner + in-memory replica set.
@@ -16,6 +17,7 @@ const AdminAuditLog = () => require("../../models/AdminAuditLog");
 const MIN = 60 * 1000;
 const HOUR = 60 * MIN;
 const ago = (ms) => new Date(Date.now() - ms);
+const RID = "0123456789abcdef";
 let ADMIN, AT, GT, HT, BT, GHOST, ROLE_ADMIN, GUEST;
 // `get(path)` is the admin; `get(path, undefined)` is a caller with no token at all (a default parameter would turn it back into the admin)
 const get = (path, ...rest) => h.api("GET", `/admin/logs${path}`, { token: rest.length ? rest[0] : AT });
@@ -56,6 +58,11 @@ async function seed() {
     { actorId: new mongoose.Types.ObjectId("64b0000000000000000000aa"), actorKind: "admin", action: "listing.delete", targetType: "ListingProperty", targetId: new mongoose.Types.ObjectId("64b0000000000000000000bb"), createdAt: ago(4 * MIN) },
     { actorId: ADMIN._id, actorKind: "admin", action: "site.sections.update", targetType: "SiteSetting", targetKey: "site_sections", createdAt: ago(60 * 30 * MIN) },
   ]);
+  // one API call (id RID) that left a row in every log, with everything the detail view shows
+  await ApiRequestLog().collection.updateOne({ status: 500, code: "SERVER_ERROR" }, { $set: { rid: RID, server: "me-c", path: "/api/v1/booking/", query: { page: "2" }, host: "api.example.test", country: "IN", ray: "8abc-BOM", reqBytes: 120, resBytes: 90, message: "Something went wrong", headers: { "content-type": "application/json", "accept-language": "en-IN" }, body: { propertyId: "64b000000000000000000222", guests: 2 }, reply: { success: false, code: "SERVER_ERROR" }, err: { name: "MongoServerError", message: "boom", stack: ["at a (x.js:1:1)"] } } });
+  await WebhookLog().collection.updateOne({ paymentId: "pay_A1" }, { $set: { rid: RID, ip: "203.0.113.50", ua: "Razorpay-Webhook/1.0", country: "IN", headers: { "content-type": "application/json" }, payload: { event: "payment.captured", payload: { payment: { entity: { id: "pay_A1", status: "captured" } } } } } });
+  await EmailLog().collection.updateOne({ to: "asha@example.com" }, { $set: { rid: RID, from: "Majestic Escape <notify@majesticescape.in>", params: { firstName: "Asha" }, trigger: { method: "POST", route: "/api/v1/booking/", actorKind: "user", actorId: "64b000000000000000000111" } } });
+  await AdminAuditLog().collection.updateOne({ action: "email.control.update" }, { $set: { rid: RID, ip: "198.51.100.9", ua: "AuditTest/1.0", method: "PATCH", route: "/api/v1/admin/email-control", country: "IN" } });
 }
 
 test.before(async () => {
@@ -80,7 +87,8 @@ const PATHS = ["/summary", "/requests", "/webhooks", "/emails", "/audit"];
 
 test("authorization: anonymous 401, guests and hosts 403, banned or deleted admins 401, on every log endpoint", async () => {
   const id = (await WebhookLog().findOne().lean())._id;
-  for (const path of [...PATHS, `/webhooks/${id}`]) {
+  const detailPaths = [`/webhooks/${id}`, `/requests/${(await ApiRequestLog().findOne().lean())._id}`, `/emails/${(await EmailLog().findOne().lean())._id}`, `/audit/${(await AdminAuditLog().findOne().lean())._id}`];
+  for (const path of [...PATHS, ...detailPaths]) {
     for (const [label, token, status] of [["anonymous", undefined, 401], ["guest", GT, 403], ["host", HT, 403], ["banned admin", BT, 401], ["deleted admin", GHOST, 401]]) {
       const r = await get(path, token);
       assert.equal(r.status, status, `${path} as ${label}: ${JSON.stringify(r.body)}`);
@@ -101,7 +109,10 @@ test("requests: newest first with the shared paging block; filters narrow it; so
   assert.deepEqual([first.body.page, first.body.limit, first.body.totalPages, first.body.hasMore, first.body.sort], [1, 10, 3, true, "at:desc"]);
   const times = first.body.data.map((r) => new Date(r.at).getTime());
   assert.deepEqual(times, [...times].sort((a, b) => b - a));
-  assert.deepEqual(Object.keys(first.body.data[0]).sort(), ["_id", "actorId", "actorKind", "at", "code", "internal", "ip", "method", "ms", "route", "status", "ua"].filter((k) => k in first.body.data[0]).sort());
+  for (const heavy of ["body", "reply", "err", "headers", "query"]) assert.ok(!first.body.data.some((r) => heavy in r), `the list leaves out ${heavy}: it is fetched with the row`);
+  const newest = first.body.data[0];
+  assert.deepEqual([newest.rid, newest.path, newest.country, newest.message, newest.server], [RID, "/api/v1/booking/", "IN", "Something went wrong", "me-c"], "what a table row needs at a glance is in the list");
+  assert.deepEqual(newest.actor, { kind: "user", id: "64b000000000000000000111", name: null, email: null, role: null }, "an actor that no longer exists is shown by id only");
   const last = await get("/requests?limit=10&page=3");
   assert.equal(last.body.data.length, 7);
   assert.equal(last.body.hasMore, false);
@@ -184,7 +195,7 @@ test("a search text is a literal, not a pattern: a pathological regex returns at
 test("webhooks: filters, no payload in the list, the summary in the detail", async () => {
   const all = await get("/webhooks");
   assert.equal(all.body.total, 6);
-  assert.ok(all.body.data.every((r) => r.summary === undefined), "the list carries no summary");
+  assert.ok(all.body.data.every((r) => r.summary === undefined && r.payload === undefined && r.headers === undefined), "the list carries no summary, payload or headers");
   assert.deepEqual((await get("/webhooks?outcome=processed")).body.data.map((r) => r.paymentId || r.event).sort(), ["order.paid", "pay_A1"]);
   assert.equal((await get("/webhooks?signature=invalid")).body.total, 1);
   assert.equal((await get("/webhooks?event=payout.processed")).body.total, 1);
@@ -215,21 +226,22 @@ test("emails: filters by status, kind and text; only the log's own fields come b
   assert.equal((await get("/emails?status=lost")).status, 400);
   assert.equal((await get("/emails?kind=spam")).status, 400);
   const keys = new Set(all.body.data.flatMap((r) => Object.keys(r)));
-  for (const forbidden of ["params", "html", "text", "body", "otp"]) assert.ok(!keys.has(forbidden), forbidden);
+  for (const forbidden of ["params", "html", "text", "body", "otp"]) assert.ok(!keys.has(forbidden), `${forbidden}: the list leaves out what a mail contained, the detail has it`);
 });
 
 test("audit: newest first, actor names resolved, filters by action, actor kind and id; createdAt is served as at", async () => {
   const all = await get("/audit");
   assert.equal(all.body.total, 5);
   assert.equal(all.body.data[0].action, "email.control.update");
-  assert.deepEqual(all.body.data[0].actor, { kind: "admin", id: String(ADMIN._id), name: "Olivia Owner", email: "olivia@example.com" });
-  assert.deepEqual(all.body.data[0].target, { type: "SiteSetting", id: null, key: "email_control" });
+  assert.deepEqual(all.body.data[0].actor, { kind: "admin", id: String(ADMIN._id), name: "Olivia Owner", email: "olivia@example.com", role: "admin" });
+  assert.deepEqual(all.body.data[0].target, { type: "SiteSetting", id: null, key: "email_control", label: "Platform emails switch" });
   assert.deepEqual(all.body.data[0].details, { before: { enabled: true }, after: { enabled: false } });
   assert.ok(new Date(all.body.data[0].at).getTime() > Date.now() - 5 * MIN);
   const byAction = Object.fromEntries(all.body.data.map((r) => [r.action, r]));
   assert.equal(byAction["user.rename"].actor.name, "Rita Role", "an admin-role user is resolved too");
   assert.equal(byAction["user.rename"].target.id, String(GUEST._id));
-  assert.deepEqual(byAction["site.hero.draft_expire"].actor, { kind: "system", id: null, name: null, email: null });
+  assert.equal(byAction["user.rename"].target.label, "Gita Guest", "the target is named, not only numbered");
+  assert.deepEqual(byAction["site.hero.draft_expire"].actor, { kind: "system", id: null, name: null, email: null, role: null });
   assert.equal(byAction["listing.delete"].actor.name, null, "an actor that no longer exists is shown by id only");
   assert.equal(byAction["listing.delete"].actor.id, "64b0000000000000000000aa");
   assert.equal((await get("/audit?action=user.rename")).body.total, 1);
@@ -252,4 +264,147 @@ test("summary: the last 24 hours at a glance, with the retention and sampling a 
   assert.equal(typeof r.body.requestLog.enabled, "boolean");
   assert.equal(typeof r.body.requestLog.sample, "number");
   assert.ok(new Date(r.body.since).getTime() <= Date.now() - 23 * HOUR);
+});
+
+// --- the full record of one row ---------------------------------------------------------------------
+
+test("a request's detail has the whole call, who made it, and the mail, audit and webhook rows it caused", async () => {
+  const row = (await get("/requests?status=500")).body.data[0];
+  const r = await get(`/requests/${row._id}`);
+  assert.equal(r.status, 200);
+  const d = r.body.data;
+  assert.deepEqual([d.method, d.path, d.route, d.status, d.country, d.host, d.reqBytes, d.resBytes, d.message], ["POST", "/api/v1/booking/", "/api/v1/booking/", 500, "IN", "api.example.test", 120, 90, "Something went wrong"]);
+  assert.deepEqual(d.query, { page: "2" });
+  assert.deepEqual(d.body, { propertyId: "64b000000000000000000222", guests: 2 });
+  assert.equal(d.reply.code, "SERVER_ERROR");
+  assert.equal(d.err.name, "MongoServerError");
+  assert.deepEqual(d.headers["accept-language"], "en-IN");
+  assert.deepEqual(d.actor, { kind: "user", id: "64b000000000000000000111", name: null, email: null, role: null });
+  assert.deepEqual(d.related.emails.map((e) => [e.to, e.status]), [["asha@example.com", "sent"]]);
+  assert.deepEqual(d.related.audit.map((a) => a.action), ["email.control.update"]);
+  assert.deepEqual(d.related.webhooks.map((w) => w.event), ["payment.captured"]);
+  assert.equal((await get("/requests/not-an-id")).status, 404);
+  assert.equal((await get(`/requests/${new mongoose.Types.ObjectId()}`)).status, 404);
+});
+
+test("the people in a request are named: an admin, a guest and a host are told apart", async () => {
+  const guest = await h.makeUser({ firstName: "Gita", lastName: "Guest", email: "gita-detail@example.com" });
+  const host = await h.makeUser({ role: "host", firstName: "Hari", lastName: "Host", email: "hari-detail@example.com" });
+  await ApiRequestLog().collection.insertMany([
+    { at: ago(0), method: "GET", route: "/api/v1/x", status: 200, ms: 1, ip: "198.51.100.2", actorKind: "user", actorId: String(guest._id) },
+    { at: ago(0), method: "GET", route: "/api/v1/x", status: 200, ms: 1, ip: "198.51.100.3", actorKind: "user", actorId: String(host._id) },
+  ]);
+  const rows = (await get("/requests?q=/api/v1/x&limit=5")).body.data;
+  const by = Object.fromEntries(rows.map((r) => [r.actorId, r.actor]));
+  assert.deepEqual(by[String(guest._id)], { kind: "user", id: String(guest._id), name: "Gita Guest", email: "gita-detail@example.com", role: "user" });
+  assert.deepEqual(by[String(host._id)], { kind: "user", id: String(host._id), name: "Hari Host", email: "hari-detail@example.com", role: "host" });
+  await ApiRequestLog().deleteMany({ route: "/api/v1/x" });
+});
+
+test("requests can be found by the call's id, its address, its message, or the person who made it", async () => {
+  assert.equal((await get(`/requests?q=${RID}`)).body.total, 1, "by request id");
+  assert.equal((await get("/requests?q=/api/v1/booking/")).body.total, 1, "by the path as it was asked for");
+  assert.equal((await get("/requests?q=something%20went%20wrong")).body.total, 1, "by the sentence the server answered");
+  assert.equal((await get("/requests?q=api.example.test")).body.total, 1, "by host");
+  assert.equal((await get("/requests?q=olivia%40example.com")).body.total, 1, "by the e-mail of the person who made the call");
+  assert.equal((await get("/requests?q=Olivia")).body.total, 1, "by their name");
+  assert.equal((await get("/requests?q=zz-nobody-zz")).body.total, 0);
+});
+
+test("a webhook's detail has the payload, how it arrived and the API request that carried it", async () => {
+  const row = (await get("/webhooks?q=pay_A1")).body.data[0];
+  const d = (await get(`/webhooks/${row._id}`)).body.data;
+  assert.equal(d.payload.payload.payment.entity.status, "captured");
+  assert.deepEqual([d.ip, d.ua, d.country], ["203.0.113.50", "Razorpay-Webhook/1.0", "IN"]);
+  assert.deepEqual(d.summary, { payment: { id: "pay_A1", status: "captured" } }, "older rows keep their summary");
+  assert.deepEqual([d.request.status, d.request.route], [500, "/api/v1/booking/"]);
+  assert.equal((await get(`/webhooks?q=${RID}`)).body.total, 1, "found by request id");
+});
+
+test("a webhook for a payment this system knows links to its payment and booking", async () => {
+  const Payment = require("../../models/Payment");
+  const booking = new mongoose.Types.ObjectId();
+  const property = new mongoose.Types.ObjectId();
+  await Payment.collection.insertOne({ orderId: "order_A1", paymentId: "pay_A1", amount: 2340000, currency: "INR", status: "paid", bookingId: booking, propertyId: property, paymentType: "pay-in" });
+  try {
+    const row = (await get("/webhooks?q=pay_A1")).body.data[0];
+    const d = (await get(`/webhooks/${row._id}`)).body.data;
+    assert.equal(d.links.payment.status, "paid");
+    assert.equal(d.links.payment.bookingId, String(booking));
+    assert.equal(d.links.payment.propertyId, String(property));
+    const other = (await get("/webhooks?q=pay_B2")).body.data[0];
+    assert.equal((await get(`/webhooks/${other._id}`)).body.data.links, undefined, "no link where there is no payment");
+  } finally {
+    await Payment.collection.deleteOne({ orderId: "order_A1" });
+  }
+});
+
+test("an email's detail has what it was, from whom, the values filled in, and the call that caused it", async () => {
+  const row = (await get("/emails?q=asha@")).body.data[0];
+  const d = (await get(`/emails/${row._id}`)).body.data;
+  assert.equal(d.from, "Majestic Escape <notify@majesticescape.in>");
+  assert.deepEqual(d.params, { firstName: "Asha" });
+  assert.deepEqual(d.trigger, { method: "POST", route: "/api/v1/booking/", actorKind: "user", actorId: "64b000000000000000000111" });
+  assert.deepEqual([d.request.status, d.request.route], [500, "/api/v1/booking/"]);
+  assert.equal((await get(`/emails?q=${RID}`)).body.total, 1, "found by request id");
+  assert.equal((await get("/emails?q=/api/v1/booking/")).body.total, 1, "found by the route that caused it");
+  assert.equal((await get(`/emails/${new mongoose.Types.ObjectId()}`)).status, 404);
+});
+
+test("an audit entry says what changed, where it was made from, and the call behind it", async () => {
+  const list = (await get("/audit")).body.data;
+  const sw = list.find((r) => r.action === "email.control.update");
+  assert.deepEqual(sw.changes, [{ field: "enabled", from: true, to: false }]);
+  assert.deepEqual([sw.ip, sw.ua, sw.method, sw.route, sw.country, sw.rid], ["198.51.100.9", "AuditTest/1.0", "PATCH", "/api/v1/admin/email-control", "IN", RID]);
+  const rename = list.find((r) => r.action === "user.rename");
+  assert.deepEqual(rename.changes, [{ field: "value", from: "A", to: "B" }], "a plain before and after is one change");
+  const hero = list.find((r) => r.action === "site.hero.draft_expire");
+  assert.deepEqual(hero.changes, [], "an entry without a before and after has no changes, and no made-up ones");
+  const d = (await get(`/audit/${sw._id}`)).body.data;
+  assert.deepEqual(d.request.route, "/api/v1/booking/");
+  assert.equal(d.actor.name, "Olivia Owner");
+  assert.equal((await get(`/audit?q=${RID}`)).body.total, 1, "found by request id");
+  assert.equal((await get(`/audit/${new mongoose.Types.ObjectId()}`)).status, 404);
+});
+
+test("diffDetails: nested values, lists and dates are compared by their parts; unchanged parts are left out", () => {
+  const { diffDetails } = require("../../services/adminLogs");
+  assert.deepEqual(
+    diffDetails({ before: { enabled: true, keepSignInCodes: true, nested: { a: 1, b: [1, 2] } }, after: { enabled: false, keepSignInCodes: true, nested: { a: 2, b: [1, 2] } } }).changes,
+    [{ field: "enabled", from: true, to: false }, { field: "nested.a", from: 1, to: 2 }],
+  );
+  assert.deepEqual(diffDetails({ before: { a: 1 }, after: { a: 1, b: "new" } }).changes, [{ field: "b", from: null, to: "new" }]);
+  assert.deepEqual(diffDetails({ before: { sections: ["a", "b"] }, after: { sections: ["a"] } }).changes, [{ field: "sections", from: "a, b", to: "a" }]);
+  const when = new Date("2026-12-06T10:00:00Z");
+  assert.deepEqual(diffDetails({ before: { at: when }, after: { at: new Date("2026-12-07T10:00:00Z") } }).changes, [{ field: "at", from: "2026-12-06T10:00:00.000Z", to: "2026-12-07T10:00:00.000Z" }]);
+  const long = diffDetails({ before: "x".repeat(500), after: "y" }).changes[0];
+  assert.ok(long.from.length <= 201, "a long value is cut");
+  const info = diffDetails({ hostId: "64b000000000000000000001", mime: "image/png", bytes: 120, before: { a: 1 }, after: { a: 2 } });
+  assert.deepEqual(info.info, [{ field: "hostId", value: "64b000000000000000000001" }, { field: "mime", value: "image/png" }, { field: "bytes", value: 120 }]);
+  assert.deepEqual(diffDetails(undefined), { changes: [], info: [] });
+  assert.deepEqual(diffDetails(null), { changes: [], info: [] });
+  assert.deepEqual(diffDetails("text"), { changes: [], info: [{ field: "value", value: "text" }] });
+});
+
+test("a search that is an address, an id or a path does not scan the people; a name does", async () => {
+  const User = require("../../models/User");
+  const real = User.find;
+  let scans = 0;
+  User.find = function (filter, ...rest) {
+    if (filter && filter.$or) scans += 1;
+    return real.call(this, filter, ...rest);
+  };
+  try {
+    for (const q of [RID, "192.0.2.77", "/api/v1/booking/", "2001:db8::1", String(ADMIN._id), "ab"]) await get(`/requests?q=${encodeURIComponent(q)}`);
+    assert.equal(scans, 0, "no scan for an id, an address, a path or a text too short to be a name");
+    await get("/requests?q=Olivia");
+    assert.equal(scans, 1, "a name is looked up among the people");
+  } finally {
+    User.find = real;
+  }
+});
+
+test("a person is found by words in any order: first and last name, either way round, or part of the e-mail", async () => {
+  for (const q of ["Olivia Owner", "Owner Olivia", "olivia@example", "owner olivia"]) assert.equal((await get(`/requests?q=${encodeURIComponent(q)}`)).body.total, 1, q);
+  assert.equal((await get("/requests?q=Olivia%20Nobody")).body.total, 0, "every word must match");
 });

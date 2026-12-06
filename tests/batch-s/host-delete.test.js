@@ -36,6 +36,9 @@ test("a host deletes its own draft: the row is gone, the audit row names the hos
   assert.ok(audit, "audit row written");
   assert.equal(audit.actorKind, "host");
   assert.equal(String(audit.actorId), String(HOST._id));
+  assert.deepEqual([audit.method, audit.route], ["DELETE", "/api/v1/properties/host/:id"], "the audit row says which call deleted it");
+  assert.equal(typeof audit.ip, "string", "and from where");
+  assert.ok(audit.ua, "and on what device");
 });
 
 test("a host withdraws its own pending submission", async () => {

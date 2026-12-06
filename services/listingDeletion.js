@@ -26,6 +26,7 @@ const ExternalCalendar = require("../models/ExternalCalendar");
 const BookingInterest = require("../models/BookingInterest");
 const User = require("../models/User");
 const AdminAuditLog = require("../models/AdminAuditLog");
+const adminAudit = require("./adminAudit");
 const storage = require("./storage");
 
 // Admins delete pending submissions and abandoned drafts; a host deletes its
@@ -106,6 +107,7 @@ async function deleteListingTransaction({ listingId, actorId, actorKind = "admin
             action: "listing.delete",
             targetType: "ListingProperty",
             targetId: listing._id,
+            ...adminAudit.callerOf(), // from where and how, taken from the call that is running (none for a script)
             details: {
               hostId: listing.host ? String(listing.host) : null,
               title: listing.title || "",

@@ -1,7 +1,9 @@
 // Every mail goes through utils/sendEmail.js deliver(): the platform email
 // switch (services/emailControl.js) decides, Brevo is called with a timeout,
-// and one row per attempt lands in the email log (models/EmailLog.js) without
-// the text, the params or any sign-in code. Brevo itself is stubbed.
+// and one row per attempt lands in the email log (models/EmailLog.js): who it went to,
+// from whom, what it was (template, the values filled in, or the text of a server-built
+// notification), what Brevo answered and which call caused it. Never a sign-in code, a
+// token or an attachment's bytes. Brevo itself is stubbed.
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const axios = require("axios");
@@ -24,7 +26,7 @@ function installBrevo() {
     calls.push({ payload, cfg });
     if (mode === "fail400") {
       const e = new Error("Request failed with status code 400");
-      e.response = { status: 400, data: { message: failMessage } };
+      e.response = { status: 400, data: { code: "invalid_parameter", message: failMessage } };
       throw e;
     }
     if (mode === "timeout") throw new Error("timeout of 15000ms exceeded");
@@ -69,12 +71,13 @@ test.beforeEach(async () => {
   calls.length = 0;
   mode = "ok";
   failMessage = "Template not found";
+  await opsLog().flush(); // the last mail of the previous test is written without being awaited: let it land before the log is emptied
   await EmailLog().deleteMany({});
   await require("../../models/SiteSetting").collection.deleteMany({ _id: "email_control" });
   require("../../services/emailControl").__resetCache();
 });
 
-test("a template mail is sent once and logged as sent: recipient, template, provider id; never the params or an attachment", async () => {
+test("a template mail is sent once and logged as sent: recipient, sender, template, the values filled in, provider id; never a code or an attachment's bytes", async () => {
   const out = await mail().sendEmail("Guest@Gmail.com", 8, { firstName: "Asha", otp: "123456", guestName: "Asha Kulkarni" }, [{ name: "invoice.pdf", content: "QUJDREVGRw==", type: "application/pdf" }]);
   assert.deepEqual(out, { messageId: "<m1@brevo>" });
   assert.equal(calls.length, 1);
@@ -89,8 +92,23 @@ test("a template mail is sent once and logged as sent: recipient, template, prov
   assert.equal(row.httpStatus, 201);
   assert.equal(row.attachments, 1);
   assert.ok(row.at instanceof Date && row.ms >= 0);
+  assert.equal(row.from, "Majestic Escape <notify@majesticescape.in>");
+  assert.equal(row.params.firstName, "Asha");
+  assert.equal(row.params.guestName, "Asha Kulkarni");
+  assert.equal(row.params.otp, "[hidden]", "a code passed as a parameter is hidden whatever the kind");
+  assert.equal(row.trigger, undefined, "no request caused this one (a background job or a script)");
   const text = JSON.stringify(row);
-  for (const secret of ["Asha", "123456", "Kulkarni", "QUJDREVGRw"]) assert.ok(!text.includes(secret), `the log row must not hold "${secret}"`);
+  for (const secret of ["123456", "QUJDREVGRw"]) assert.ok(!text.includes(secret), `the log row must not hold "${secret}"`);
+});
+
+test("a template mail's values keep their meaning but not their secrets: a signed link loses its token", async () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJib29raW5nSWQiOiI2NGIwMDAwMDAwMDAwMDAwMDAwMDAwMDMifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+  await mail().sendEmail("guest@gmail.com", 8, { userUrl: `https://www.majesticescape.in/rating?token=${jwt}&booking=64b000000000000000000003`, checkIn: "2026-12-20", total: 15000 });
+  const [row] = await rows();
+  assert.equal(row.params.userUrl, "https://www.majesticescape.in/rating?token=[hidden]&booking=64b000000000000000000003");
+  assert.equal(row.params.checkIn, "2026-12-20");
+  assert.equal(row.params.total, 15000);
+  assert.ok(!JSON.stringify(row).includes("eyJhbGci"));
 });
 
 test("a failed send is logged as failed with the provider's reason and still throws the caller's error", async () => {
@@ -102,19 +120,32 @@ test("a failed send is logged as failed with the provider's reason and still thr
   assert.equal(a.status, "failed");
   assert.equal(a.httpStatus, 400);
   assert.equal(a.error, "Template not found");
+  assert.equal(a.errorCode, "invalid_parameter", "Brevo's own code for what was wrong");
   assert.equal(b.status, "failed");
   assert.equal(b.httpStatus, undefined);
   assert.match(b.error, /timeout of 15000ms/);
 });
 
-test("a server-built notification is logged with its subject, not its text", async () => {
+test("a server-built notification is logged with its subject and its text, line breaks kept", async () => {
   await mail().sendHostNotification("host@gmail.com", "Hana", "Your payout of Rs 4,200 is on the way", { subject: "Payout update", tag: "Action needed" });
   const [row] = await rows();
   assert.equal(row.kind, "notification");
   assert.equal(row.subject, "Payout update");
   assert.equal(row.templateId, undefined);
   assert.equal(row.status, "sent");
-  assert.ok(!JSON.stringify(row).includes("4,200"));
+  assert.match(row.text, /Hana/);
+  assert.match(row.text, /Your payout of Rs 4,200 is on the way/);
+  assert.ok(row.text.length <= 2000);
+  assert.equal(row.params, undefined, "a notification has a text, not template values");
+});
+
+test("a notification text keeps its paragraphs, loses control characters and any token in a link", async () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJib29raW5nSWQiOiI2NGIwMDAwMDAwMDAwMDAwMDAwMDAwMDMifQ.c2lnbmF0dXJlLXNpZ25hdHVyZQ";
+  await mail().sendHostNotification("host@gmail.com", "Hana", `First paragraph\n\nSecond\u0000 paragraph ${"z".repeat(4000)}`, { subject: "S", ctaUrl: `https://www.majesticescape.in/host/dashboard?token=${jwt}`, ctaLabel: "Open" });
+  const [row] = await rows();
+  assert.match(row.text, /First paragraph\n\nSecond paragraph/);
+  assert.ok(!row.text.includes("\u0000") && row.text.length <= 2000);
+  assert.ok(!JSON.stringify(row).includes("eyJhbGci"));
 });
 
 test("sign-in codes: the mail carries the code, the log never does; admin codes are their own kind", async () => {
@@ -131,6 +162,7 @@ test("sign-in codes: the mail carries the code, the log never does; admin codes 
   assert.deepEqual(all.map((r) => r.kind), ["code", "admin_code", "admin_code", "code"]);
   assert.deepEqual(all.map((r) => r.status), ["sent", "sent", "sent", "sent"]);
   for (const code of ["654321", "654322", "654323", "654324"]) assert.ok(!JSON.stringify(all).includes(code), `the log must not hold ${code}`);
+  assert.ok(all.every((r) => r.params === undefined && r.text === undefined), "a sign-in code mail keeps no values at all");
 });
 
 test("a reserved test address never reaches Brevo and is logged as skipped", async () => {
@@ -222,4 +254,39 @@ test("fields are bounded and cleaned: a long or hostile subject and error cannot
   assert.ok(row.subject.length <= 150 && !/[\r\n\u0000]/.test(row.subject));
   assert.ok(row.error.length <= 300 && !/[\r\n\u0000]/.test(row.error));
   assert.match(row.error, /^Provider said/);
+});
+
+test("a mail says which call caused it: the request id, the route, who made the call", async () => {
+  const requestContext = require("../../services/requestContext");
+  const req = { method: "POST", originalUrl: "/api/v1/booking/64b000000000000000000003/cancel", baseUrl: "/api/v1/booking", route: { path: "/:id/cancel" }, actor: { kind: "admin", id: "64b0000000000000000000aa" } };
+  await requestContext.run({ rid: "abcdef0123456789", req }, () => mail().sendEmail("guest@gmail.com", 8, { a: 1 }));
+  const [row] = await rows();
+  assert.equal(row.rid, "abcdef0123456789");
+  assert.deepEqual(row.trigger, { method: "POST", route: "/api/v1/booking/:id/cancel", actorKind: "admin", actorId: "64b0000000000000000000aa" });
+});
+
+test("a sign-in code mail found through the real route points back at the request that asked for it", async () => {
+  Object.assign(process.env, { REQUEST_LOG: "on", REQUEST_LOG_SAMPLE: "1" });
+  opsLog().__resetConfig();
+  try {
+    const user = await h.makeUser({ email: "mail-trigger@gmail.com", isVerified: true });
+    const res = await fetch(`${h.baseUrl()}/login/request-otp`, { method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": "198.51.100.77" }, body: JSON.stringify({ email: user.email }) });
+    const rid = res.headers.get("x-request-id");
+    assert.match(rid, /^[0-9a-f]{16}$/);
+    const mails = (await rows()).filter((r) => r.to === user.email.toLowerCase());
+    assert.equal(mails.length, 1);
+    assert.equal(mails[0].rid, rid);
+    assert.equal(mails[0].trigger.route, "/api/v1/login/request-otp");
+    assert.equal(mails[0].trigger.method, "POST");
+    assert.equal(mails[0].trigger.actorKind, "anonymous");
+  } finally {
+    process.env.REQUEST_LOG = "off";
+    opsLog().__resetConfig();
+  }
+});
+
+test("a provider error that echoes a secret never keeps it", async () => {
+  opsLog().logEmail({ to: "a@gmail.com", kind: "template", status: "failed", error: "Invalid key Bearer abcdef1234567890XYZ for card 4111 1111 1111 1111" });
+  const [row] = await rows();
+  assert.equal(row.error, "Invalid key Bearer [token] for card [card number]");
 });

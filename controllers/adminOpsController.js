@@ -33,16 +33,20 @@ exports.logsWebhooks = viewer("webhooks", adminLogs.webhooks);
 exports.logsEmails = viewer("emails", adminLogs.emails);
 exports.logsAudit = viewer("audit", adminLogs.audit);
 
-// GET /admin/logs/webhooks/:id: the allow-listed summary of one delivery
-exports.logsWebhook = async (req, res) => {
+// GET /admin/logs/<log>/:id: the whole record of one row, with the people and records it refers to
+const detail = (name, fn) => async (req, res) => {
   try {
-    const row = await adminLogs.webhook(req.params.id);
+    const row = await fn(req.params.id);
     if (!row) return fail(res, 404, "NOT_FOUND", "Not found");
     return res.json({ success: true, data: row });
   } catch (err) {
-    return logError(res, err, "webhook log detail");
+    return logError(res, err, `${name} log detail`);
   }
 };
+exports.logsRequest = detail("request", adminLogs.requestDetail);
+exports.logsWebhook = detail("webhook", adminLogs.webhook);
+exports.logsEmail = detail("email", adminLogs.emailDetail);
+exports.logsAuditEntry = detail("audit", adminLogs.auditDetail);
 
 // GET /admin/email-control
 exports.getEmailControl = async (req, res) => {

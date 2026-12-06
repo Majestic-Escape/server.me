@@ -2,8 +2,9 @@
 // deliver() (platform email switch, timeout, email log).
 const { deliver, DEFAULT_SENDER } = require("./sendEmail");
 
+// Unpredictable (crypto): Math.random is guessable from a few outputs.
 exports.generateOtp = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return require("crypto").randomInt(100000, 1000000).toString();
 };
 
 exports.sendGuestLoginOtpEmail = async (email, name, otp) => {

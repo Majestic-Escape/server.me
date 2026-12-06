@@ -30,11 +30,11 @@ async function sendOTPEmail(recipientEmail, firstName, otp) {
 }
 
 /**
- * Generates a random 6-digit OTP
+ * Generates a random 6-digit OTP. Unpredictable (crypto): Math.random is guessable from a few outputs.
  * @returns {string} 6-digit OTP
  */
 const generateOTP = () => {
-  return Math.floor(100000 + Math.random() * 900000).toString();
+  return require("crypto").randomInt(100000, 1000000).toString();
 };
 
 /**

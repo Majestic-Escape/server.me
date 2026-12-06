@@ -1,14 +1,7 @@
-// utils/otpUtils.js
-const axios = require("axios");
+// utils/otpUtils.js: registration codes. The mail itself is sent by
+// utils/sendEmail.js deliver() (platform email switch, timeout, email log).
 require("dotenv").config();
-const { isUndeliverable, skipUndeliverable } = require("./sendEmail");
-
-// Configuration constants
-const BREVO_API_URL = "https://api.brevo.com/v3/smtp/email";
-const DEFAULT_SENDER = {
-  name: process.env.EMAIL_SENDER_NAME || "Majestic Escape",
-  email: process.env.EMAIL_SENDER_ADDRESS || "notify@majesticescape.in",
-};
+const { deliver, DEFAULT_SENDER } = require("./sendEmail");
 
 /**
  * Sends OTP email using Brevo's API
@@ -18,48 +11,22 @@ const DEFAULT_SENDER = {
  * @returns {Promise} API response
  */
 async function sendOTPEmail(recipientEmail, firstName, otp) {
-  if (isUndeliverable(recipientEmail)) return skipUndeliverable(recipientEmail);
-  // Prepare the request payload for Brevo API
-  const requestPayload = {
-    sender: DEFAULT_SENDER,
-    to: [{ email: recipientEmail }],
-    templateId: parseInt(process.env.REGISTRATION_OTP_TEMPLATE_ID),
-    params: {
-      firstName: firstName,
-      otp: otp,
-    },
-  };
-
-  try {
-    // Make API request to Brevo
-    const response = await axios.post(BREVO_API_URL, requestPayload, {
-      headers: {
-        accept: "application/json",
-        "api-key": process.env.BREVO_API_KEY,
-        "content-type": "application/json",
+  const templateId = parseInt(process.env.REGISTRATION_OTP_TEMPLATE_ID);
+  return deliver({
+    to: recipientEmail,
+    kind: "code",
+    templateId,
+    payload: {
+      sender: DEFAULT_SENDER,
+      to: [{ email: recipientEmail }],
+      templateId,
+      params: {
+        firstName: firstName,
+        otp: otp,
       },
-    });
-
-    console.log("Email sent successfully:", {
-      messageId: response.data.messageId,
-      recipient: recipientEmail,
-    });
-
-    return response.data;
-  } catch (error) {
-    // Enhanced error logging
-    console.error("Error sending email:", {
-      status: error.response?.status,
-      message: error.response?.data?.message || error.message,
-      recipient: recipientEmail,
-    });
-
-    throw new Error(
-      `Failed to send OTP email: ${
-        error.response?.data?.message || error.message
-      }`
-    );
-  }
+    },
+    errorPrefix: "Failed to send OTP email",
+  });
 }
 
 /**

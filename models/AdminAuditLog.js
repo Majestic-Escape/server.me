@@ -25,6 +25,8 @@ const ACTIONS = [
   "site.hero.draft_expire",
   // website sections switches (services/siteSections.js); target: SiteSetting "site_sections", details { before, after }
   "site.sections.update",
+  // platform email switch (services/emailControl.js); target: SiteSetting "email_control", details { before, after }
+  "email.control.update",
   // refunds owed (services/refunds.js): an admin retried one now, or recorded it as paid another way; target: Payment
   "refund.retried",
   "refund.settled_manually",

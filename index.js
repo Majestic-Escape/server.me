@@ -265,6 +265,8 @@ app.use("/api/v1/property-registration-no", propertyRegistrationNoRoutes);
 // app.use("/api/v1/stay", stayRoutes);
 app.use("/api/v1/review", reviewRoutes);
 app.use("/api/v1/admin", adminRoutes);
+// Platform email switch + log viewers (docs/admin-logs.md)
+app.use("/api/v1/admin", require("./routes/adminOpsRoutes"));
 app.use("/api/v1/hostData", hostRoutes);
 // KYC Routes
 app.use("/api/v1/pan-kyc", panKycRoutes);

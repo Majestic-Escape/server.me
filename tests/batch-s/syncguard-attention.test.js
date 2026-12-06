@@ -122,7 +122,8 @@ test("the more urgent side wins and a tie goes to the inbound side", () => {
 test("a state nobody planned for is never silently fine", () => {
   assert.strictEqual(pick(judge({ inbound: { state: "SOMETHING_NEW" } })), "check/UNKNOWN");
   assert.strictEqual(pick(judge({ outbound: { state: "SOMETHING_NEW" } })), "check/UNKNOWN");
-  assert.strictEqual(pick(judge({ inbound: undefined, outbound: undefined })), "ok/WORKING");
+  // nothing at all (a connection the states code could not judge) is not fine either
+  assert.strictEqual(pick(judge({ inbound: null, outbound: null })), "check/UNKNOWN");
 });
 
 test("every message names the site (or the pause), is short and has no em dash", () => {
@@ -152,4 +153,16 @@ test("a stay is folded from its connections; an acknowledgement only counts whil
   assert.strictEqual(listingState(["wait", "check"], false), "CHECK");
   assert.strictEqual(listingState(["check", "finish", "wait"], false), "FINISH");
   assert.strictEqual(listingState(["ok", "fix", "finish"], true), "FIX");
+});
+
+test("R4: a first read that never happens is a soft wait for 24 hours, then check", () => {
+  const pending = { state: "PENDING" };
+  const at = (ms) => attentionOf({ label: LABEL, inbound: pending, outbound: { state: "ACTIVE" }, conn: { export: {}, sync: { firstAttemptAt: ago(ms) } }, now: NOW });
+  assert.strictEqual(pick(at(24 * HOUR - 60_000)), "wait/FIRST_CHECK");
+  assert.strictEqual(pick(at(24 * HOUR)), "check/FIRST_CHECK_LONG");
+  assert.match(at(25 * HOUR).message, /Airbnb/);
+  assert.match(at(25 * HOUR).message, /Check Airbnb now/);
+  // no timestamp at all stays soft; createdAt is the fallback
+  assert.strictEqual(pick(judge({ inbound: pending })), "wait/FIRST_CHECK");
+  assert.strictEqual(pick(attentionOf({ label: LABEL, inbound: pending, outbound: { state: "ACTIVE" }, conn: { export: {}, createdAt: ago(30 * HOUR) }, now: NOW })), "check/FIRST_CHECK_LONG");
 });

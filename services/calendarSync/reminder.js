@@ -22,6 +22,10 @@ const REMINDER_STATUSES = ["processing", "active"]; // submitted for review, or 
 // shortcut: the newest 50 stays; the calendar page's picker has the same cap. Page through them if a host ever has more.
 const MAX_STAYS = 50;
 const NO_ROWS = { conflicts: 0, overlaps: 0 };
+// Other sites exportFeed.classifyAgent can name (not "Google Calendar", "Calendar app" or "Other"):
+// one of them reading a stay's live Majestic link in the last two days means the stay is still listed there.
+const OTHER_SITES = ["Airbnb", "Booking.com", "Agoda", "Vrbo", "MakeMyTrip"];
+const STILL_READING_MS = 48 * 3600_000;
 
 function connectionItem(conn, counts, now, paused) {
   const channel = conn.channel || channels.inferChannel(conn.url);
@@ -48,7 +52,7 @@ async function hostOverview({ actorId, now = new Date() }) {
   const ids = stays.map((s) => s._id);
   const [conns, acks] = await Promise.all([
     ExternalCalendar.find({ propertyId: { $in: ids }, kind: "import", status: { $ne: "disconnected" } })
-      .select("propertyId channel name url status sync export secret lastFetched")
+      .select("propertyId channel name url status sync export secret lastFetched createdAt")
       .lean(),
     CalendarSyncAck.find({ _id: { $in: ids } }).select("_id").lean(),
   ]);
@@ -69,7 +73,8 @@ async function hostOverview({ actorId, now = new Date() }) {
     const onlyHere = !items.length && acked.has(key);
     return { id: key, title: s.title || "", status: s.status, state: attention.listingState(items.map((i) => i.level), onlyHere), onlyHere, connections: items };
   });
-  if (connected.length) background(CalendarSyncAck.deleteMany({ _id: { $in: connected } }), "clear acknowledgements of connected stays");
+  // only statements older than this read: one made while this was running (the host disconnected and said it again) stays
+  if (connected.length) background(CalendarSyncAck.deleteMany({ _id: { $in: connected }, at: { $lt: now } }), "clear acknowledgements of connected stays");
   return { paused, needsAction: listings.filter((l) => l.state !== "PROTECTED" && l.state !== "ONLY_HERE").length, listings };
 }
 
@@ -83,6 +88,15 @@ async function setOnlyHere({ listing, actorId, onlyHere, now = new Date() }) {
   }
   if (await ExternalCalendar.exists({ propertyId: listing._id, kind: "import", status: { $ne: "disconnected" } })) {
     throw new connections.ConnError(409, "HAS_CONNECTIONS", "This stay already has a connected site. Disconnect it first if you no longer list it there.");
+  }
+  // The evidence contradicts the statement: a named site read this stay's Majestic link (a disconnected
+  // site whose link is still on, or an old Majestic-only feed) within two days. Stopping the link is the way out.
+  const reader = await ExternalCalendar.findOne({ propertyId: listing._id, secret: { $type: "string" }, "export.lastServedAgent": { $in: OTHER_SITES }, "export.lastServedAt": { $gte: new Date(now.getTime() - STILL_READING_MS) } })
+    .select("export.lastServedAgent")
+    .lean();
+  if (reader) {
+    const site = reader.export.lastServedAgent;
+    throw new connections.ConnError(409, "LINK_IN_USE", `${site} was still reading your Majestic calendar link in the last two days, so this stay may still be listed there. Connect ${site}, or stop its Majestic link first if you no longer list the stay there.`);
   }
   try {
     // $setOnInsert: asking again keeps the first answer and its time.

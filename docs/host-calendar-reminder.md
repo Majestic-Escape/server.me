@@ -72,11 +72,13 @@ Anti-goals (a failure even if it "works")
 | `GET /calendarSync/host/overview` | The signed-in host's stays in review or live with their state. Never a calendar URL, a feed link or a token. |
 | `POST /calendarSync/properties/:id/only-here` `{ onlyHere: boolean }` | Host only (an admin cannot attest for a host). 409 `HAS_CONNECTIONS` while a site is connected. Returns the panel data (same shape as the other POSTs). |
 
-Overview cost: 1 read of the host's stays (`host` index, newest 50), then in
-parallel 1 read of their active connections, 1 aggregate of their imported
-future bookings (skipped with no connections), 1 read of their acks; plus a
-cached (10 s) ops-flag read. Lazy clean-up: an ack on a stay that has a connection
-is deleted in the background (the host evidently lists elsewhere).
+Overview cost: 1 read of the host's stays (`host` index, newest 50) together with
+the cached (10 s) ops flag; then in parallel 1 read of their active connections
+(`propertyId` + `kind` index) and 1 read of their acks (`_id`); then 1 aggregate of
+their imported future bookings, narrowed to those connections (connection index),
+skipped when nothing is connected. At most 5 operations, measured by a test.
+Lazy clean-up: an ack on a stay that has a connection is deleted in the
+background (the host evidently lists elsewhere).
 
 ### 4.2 Rules (the scenario table)
 

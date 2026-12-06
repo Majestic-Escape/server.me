@@ -16,7 +16,7 @@ const flags = require("./flags");
 const CalendarSyncAck = require("../../models/CalendarSyncAck");
 const journal = require("./journal");
 const { hostRelease } = require("./reconcile");
-const { newToken, sha256, maskUrl, waitAtMost, utcDayNumber, DAY_MS, dayStr } = require("./util");
+const { newToken, sha256, maskUrl, waitAtMost, utcDayNumber, DAY_MS, dayStr, background } = require("./util");
 
 const MAX_CONNECTIONS_PER_LISTING = 10;
 const maxConnectionsPerHost = () => Number(process.env.SYNC_MAX_CONNECTIONS_PER_HOST) || 100;
@@ -59,6 +59,13 @@ function cleanName(v, fallback) {
 }
 function urlHashOf(url) {
   return sha256(url);
+}
+
+// A connected site means the host does list elsewhere: an earlier "only on
+// Majestic" statement ends with the connection (the host reminder also removes
+// a stray one when it reads the stay, see reminder.js).
+function endOnlyHere(listing) {
+  return background(CalendarSyncAck.deleteOne({ _id: listing._id }), "end only-here");
 }
 
 async function activeConnections(propertyId) {
@@ -160,6 +167,7 @@ async function connect({ listing, actorId, channel: wanted, name, url: rawUrl, n
     }
     await Booking.updateMany({ "external.connectionId": previous._id, "external.state": "orphaned" }, { $set: { "external.state": "active", updatedAt: now }, $inc: { "external.rev": 1 } });
     await journal.record([{ type: "connection_reconnected", propertyId: listing._id, connectionId: previous._id, channel, actorId }]);
+    endOnlyHere(listing);
     const resync = engine.syncConnection(previous._id, { force: true, prefetched: tested, reason: "reconnect", now });
     const state = await waitAtMost(resync, INLINE_SYNC_WAIT_MS, "reconnect sync");
     return { id: previous._id, test: testSummary(tested.parsed), syncState: state, reconnected: true };
@@ -187,6 +195,7 @@ async function connect({ listing, actorId, channel: wanted, name, url: rawUrl, n
     throw err;
   }
   await journal.record([{ type: "connection_created", propertyId: listing._id, connectionId: doc._id, channel, actorId }]);
+  endOnlyHere(listing);
   const sync = engine.syncConnection(doc._id, { force: true, prefetched: tested, reason: "connect", now });
   const state = await waitAtMost(sync, INLINE_SYNC_WAIT_MS, "connect sync");
   return { id: doc._id, test: testSummary(tested.parsed), syncState: state };

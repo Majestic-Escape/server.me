@@ -71,7 +71,7 @@ async function eventually(fn, ms = 4000) {
 test("panel data: every connection carries its attention; a stay without one reports onlyHere", async () => {
   const h = await newHost();
   const a = await H.makeListing(h.user);
-  const id = await connect(h, a);
+  await connect(h, a);
   const res = await H.api("GET", `/calendarSync/properties/${a._id}/connections`, { token: h.token });
   assert.strictEqual(res.status, 200);
   const c = res.body.data.connections[0];
@@ -87,7 +87,6 @@ test("panel data: every connection carries its attention; a stay without one rep
   await CalendarSyncAck.create({ _id: a._id, hostId: h.user._id });
   const aRes = await H.api("GET", `/calendarSync/properties/${a._id}/connections`, { token: h.token });
   assert.strictEqual(aRes.body.data.onlyHere, false);
-  assert.ok(id);
 });
 
 test("overview: only my stays that are in review or live", async () => {
@@ -332,18 +331,150 @@ test("cost: 20 stays with 3 connections each are read in a handful of operations
   await ExternalCalendar.insertMany(rows);
   await overview(h); // warm the ops-flag cache and the connection pool
   const ops = [];
-  mongoose.set("debug", (collection, method) => ops.push(`${collection}.${method}`));
-  const res = await overview(h);
-  mongoose.set("debug", false);
+  let res;
+  try {
+    mongoose.set("debug", (collection, method) => ops.push(`${collection}.${method}`));
+    res = await overview(h);
+  } finally {
+    mongoose.set("debug", false);
+  }
   assert.strictEqual(res.status, 200);
   assert.strictEqual(res.body.data.listings.length, 20);
   assert.ok(res.body.data.listings.every((l) => l.connections.length === 3));
   const dbOps = ops.filter((o) => !/^(users|admins)\./.test(o));
   assert.ok(dbOps.length <= 6, `overview issued ${dbOps.length}: ${dbOps.join(", ")}`);
+  // the count means something only if the expected reads are in it (the aggregate included)
+  for (const expected of [/^listingproperties\./, /^externalcalendars\./, /^calendarsyncacks\./, /^bookings\.aggregate/]) assert.ok(dbOps.some((o) => expected.test(o)), `no ${expected} in: ${dbOps.join(", ")}`);
   // the cap
   const many = await newHost();
-  for (let i = 0; i < 55; i++) await H.makeListing(many.user);
+  const created = [];
+  for (let i = 0; i < 55; i++) created.push(String((await H.makeListing(many.user))._id));
   const capped = await overview(many);
   assert.strictEqual(capped.body.data.listings.length, 50);
+  assert.deepStrictEqual(capped.body.data.listings.map((l) => l.id), created.slice(5).reverse(), "the newest 50, newest first");
   assert.strictEqual(capped.body.data.needsAction, 50);
+});
+
+test("an acknowledgement dies with the connection: connect, then disconnect with no overview in between, and the stay is SETUP again", async () => {
+  const h = await newHost();
+  const l = await H.makeListing(h.user);
+  assert.strictEqual((await onlyHere(h, l, { onlyHere: true })).status, 200);
+  const id = await connect(h, l);
+  assert.ok(await eventually(async () => (await CalendarSyncAck.countDocuments({ _id: l._id })) === 0), "the connect itself removed the acknowledgement");
+  const gone = await H.api("POST", `/calendarSync/connections/${id}/disconnect`, { token: h.token, body: { acknowledge: true } });
+  assert.strictEqual(gone.status, 200, JSON.stringify(gone.body));
+  assert.strictEqual(stayIn(await overview(h), l).state, "SETUP", "never ONLY_HERE again by a statement made before the site was connected");
+});
+
+test("the background clean-up never deletes an acknowledgement newer than the overview that triggered it", async () => {
+  const reminder = require("../../services/calendarSync/reminder");
+  const h = await newHost();
+  const l = await H.makeListing(h.user);
+  await ExternalCalendar.insertMany([{ propertyId: l._id, kind: "import", channel: "AIRBNB", name: "Airbnb", status: "active", url: "https://example.test/raced.ics", secret: crypto.randomBytes(24).toString("base64url"), hostId: h.user._id, sync: { lastAttemptAt: new Date(), lastSuccessAt: new Date(), consecutiveFailures: 0 }, createdAt: new Date() }]);
+  await CalendarSyncAck.create({ _id: l._id, hostId: h.user._id }); // said just now
+  await reminder.hostOverview({ actorId: String(h.user._id), now: new Date(Date.now() - 60_000) }); // an overview that began a minute ago
+  await H.sleep(400);
+  assert.strictEqual(await CalendarSyncAck.countDocuments({ _id: l._id }), 1, "the newer acknowledgement survived");
+  await reminder.hostOverview({ actorId: String(h.user._id), now: new Date(Date.now() + 60_000) }); // one that began after it
+  assert.ok(await eventually(async () => (await CalendarSyncAck.countDocuments({ _id: l._id })) === 0), "an acknowledgement older than the overview is removed");
+});
+
+test("only-here is refused while a site is still reading the stay's Majestic link; a stopped link, an old request, an unnamed reader or a calendar app do not block", async () => {
+  const h = await newHost();
+  const l = await H.makeListing(h.user);
+  const id = await connect(h, l);
+  // the host disconnects the site but the Majestic link stays on (the default); Airbnb keeps fetching it
+  assert.strictEqual((await H.api("POST", `/calendarSync/connections/${id}/disconnect`, { token: h.token, body: { acknowledge: true } })).status, 200);
+  await setExport(id, { lastServedAt: ago(2 * HOUR), lastServedAgent: "Airbnb" });
+  const blocked = await onlyHere(h, l, { onlyHere: true });
+  assert.strictEqual(blocked.status, 409, JSON.stringify(blocked.body));
+  assert.strictEqual(blocked.body.code, "LINK_IN_USE");
+  assert.match(blocked.body.message, /Airbnb/);
+  assert.ok(!/—/.test(blocked.body.message));
+  assert.strictEqual(await CalendarSyncAck.countDocuments({ _id: l._id }), 0, "nothing was written");
+  for (const [agent, age] of [["Other", 2 * HOUR], ["Google Calendar", 2 * HOUR], ["Calendar app", 2 * HOUR], ["Airbnb", 49 * HOUR]]) {
+    await setExport(id, { lastServedAt: ago(age), lastServedAgent: agent });
+    assert.strictEqual((await onlyHere(h, l, { onlyHere: true })).status, 200, `${agent}, ${age / HOUR} h ago is not evidence`);
+    assert.strictEqual((await onlyHere(h, l, { onlyHere: false })).status, 200);
+  }
+  // stopping the Majestic link is the way out
+  await setExport(id, { lastServedAt: ago(HOUR), lastServedAgent: "Booking.com" });
+  assert.strictEqual((await onlyHere(h, l, { onlyHere: true })).status, 409);
+  assert.strictEqual((await H.api("POST", `/calendarSync/connections/${id}/stop-export`, { token: h.token })).status, 200);
+  assert.strictEqual((await onlyHere(h, l, { onlyHere: true })).status, 200);
+  // an old Majestic-only feed (no connection) that Agoda still reads blocks the same way
+  const legacy = await H.makeListing(h.user);
+  await ExternalCalendar.collection.insertOne({ propertyId: legacy._id, kind: "export", secret: crypto.randomBytes(16).toString("hex"), canonical: true, export: { lastServedAt: ago(HOUR), lastServedAgent: "Agoda" }, createdAt: new Date() });
+  const legacyBlocked = await onlyHere(h, legacy, { onlyHere: true });
+  assert.strictEqual(legacyBlocked.status, 409);
+  assert.match(legacyBlocked.body.message, /Agoda/);
+  // the same old feed that nobody has requested (or only a calendar app did) is no evidence, and is never listed as a connection
+  const quiet = await H.makeListing(h.user);
+  await ExternalCalendar.collection.insertOne({ propertyId: quiet._id, kind: "export", secret: crypto.randomBytes(16).toString("hex"), canonical: true, export: { lastServedAgent: null }, createdAt: new Date() });
+  assert.deepStrictEqual(stayIn(await overview(h), quiet).connections, []);
+  assert.strictEqual((await onlyHere(h, quiet, { onlyHere: true })).status, 200);
+});
+
+test("a duplicate-key answer to a concurrent confirmation is a success; any other database error is not swallowed", async () => {
+  const reminder = require("../../services/calendarSync/reminder");
+  const h = await newHost();
+  const l = await H.makeListing(h.user);
+  const original = CalendarSyncAck.updateOne;
+  try {
+    CalendarSyncAck.updateOne = async () => {
+      throw Object.assign(new Error("duplicate"), { code: 11000 });
+    };
+    assert.deepStrictEqual(await reminder.setOnlyHere({ listing: l, actorId: String(h.user._id), onlyHere: true }), { onlyHere: true });
+    CalendarSyncAck.updateOne = async () => {
+      throw Object.assign(new Error("database is down"), { code: 13 });
+    };
+    await assert.rejects(() => reminder.setOnlyHere({ listing: l, actorId: String(h.user._id), onlyHere: true }), /database is down/);
+  } finally {
+    CalendarSyncAck.updateOne = original;
+  }
+});
+
+test("a booking that only mirrors Majestic's own is not an overlap, and a row ending today does not count; one ending tomorrow does", async () => {
+  const h = await newHost();
+  const l = await H.makeListing(h.user);
+  const id = await connect(h, l);
+  await setExport(id, { hostConfirmedAt: ago(5 * HOUR), lastServedAt: ago(HOUR), lastServedAgent: "Airbnb" });
+  const DAY = 86_400_000;
+  const todayUtc = new Date(Math.floor(Date.now() / DAY) * DAY);
+  const row = (key, checkOut, likelyMirror) => ({ propertyId: l._id, source: "ical", status: "confirmed", checkIn: new Date(checkOut.getTime() - 2 * DAY), checkOut, nights: 2, external: { connectionId: new mongoose.Types.ObjectId(id), key, state: "active", conflict: { kind: "paid_booking", at: new Date(), likelyMirror } } });
+  await Booking.collection.insertOne(row("mirror", new Date(todayUtc.getTime() + 5 * DAY), true));
+  assert.deepStrictEqual(codes(await overview(h), l), ["ok/WORKING"], "a likely mirror of Majestic's own booking is not an overlap");
+  await Booking.collection.insertOne(row("ends-today", todayUtc, false));
+  assert.deepStrictEqual(codes(await overview(h), l), ["ok/WORKING"], "a stay that ended by today is history");
+  await Booking.collection.insertOne(row("ends-tomorrow", new Date(todayUtc.getTime() + DAY), false));
+  assert.deepStrictEqual(codes(await overview(h), l), ["fix/OVERLAP"]);
+});
+
+test("a replaced Majestic link: finish, then wait once re-confirmed, then working once the other site reads the new one", async () => {
+  const h = await newHost();
+  const l = await H.makeListing(h.user);
+  const id = await connect(h, l);
+  await H.api("POST", `/calendarSync/connections/${id}/confirm-export`, { token: h.token });
+  await setExport(id, { lastServedAt: ago(HOUR), lastServedAgent: "Airbnb" });
+  assert.deepStrictEqual(codes(await overview(h), l), ["ok/WORKING"]);
+  assert.strictEqual((await H.api("POST", `/calendarSync/connections/${id}/rotate-export`, { token: h.token })).status, 200);
+  assert.deepStrictEqual(codes(await overview(h), l), ["finish/NOT_CONFIRMED"], "the old link's requests say nothing about the new one");
+  await H.api("POST", `/calendarSync/connections/${id}/confirm-export`, { token: h.token });
+  assert.deepStrictEqual(codes(await overview(h), l), ["wait/WAITING"]);
+  await setExport(id, { lastServedAt: new Date(), lastServedAgent: "Airbnb" });
+  assert.deepStrictEqual(codes(await overview(h), l), ["ok/WORKING"]);
+});
+
+test("acknowledging while a site is being connected never leaves the stay ONLY_HERE", async () => {
+  for (let i = 0; i < 3; i++) {
+    const h = await newHost();
+    const l = await H.makeListing(h.user);
+    const p = `/race${++seq}.ics`;
+    ota.events(p, []);
+    const [said, connected] = await Promise.all([onlyHere(h, l, { onlyHere: true }), H.api("POST", `/calendarSync/properties/${l._id}/connections`, { token: h.token, body: { channel: "AIRBNB", url: ota.url(p) } })]);
+    assert.ok([200, 409].includes(said.status), String(said.status));
+    assert.strictEqual(connected.status, 201, JSON.stringify(connected.body));
+    assert.strictEqual(stayIn(await overview(h), l).state, "FINISH", "a connected stay is judged by its connection, whatever order the two arrived in");
+    assert.ok(await eventually(async () => (await CalendarSyncAck.countDocuments({ _id: l._id })) === 0), "no acknowledgement left beside the connection");
+  }
 });

@@ -28,7 +28,7 @@ function time(value) {
 }
 
 // Other site -> Majestic. Overlaps first: a stale label must never hide a double booking.
-function inboundSide({ label, inbound, counts, paused }) {
+function inboundSide({ label, inbound, counts, paused, conn, now }) {
   if ((counts.conflicts || 0) > 0 || (counts.overlaps || 0) > 0) {
     return item("fix", "OVERLAP", `A booking on ${label} overlaps another booking. Check both sites, as one guest may need to be moved.`);
   }
@@ -40,8 +40,12 @@ function inboundSide({ label, inbound, counts, paused }) {
       return item("ok", "PARTIAL", reason || `Some entries in your ${label} calendar could only be partly read.`);
     case "DEGRADED": // one failed check: transient, the panel shows it, the banner stays quiet
       return item("ok", "RETRYING", `The last check of ${label} didn't work. We'll try again automatically.`);
-    case "PENDING":
+    case "PENDING": {
+      // a first read that never happens is for the host to nudge, not to wait for ever
+      const since = time(conn.sync && conn.sync.firstAttemptAt) ?? time(conn.createdAt);
+      if (since !== null && now.getTime() - since >= WAIT_LONG_MS) return item("check", "FIRST_CHECK_LONG", `We still haven't been able to read your ${label} calendar. Open calendar sync and press Check ${label} now.`);
       return item("wait", "FIRST_CHECK", `We're reading your ${label} calendar for the first time.`);
+    }
     case "STALE":
       return paused ? item("wait", "PAUSED", PAUSED_TEXT) : item("check", "STALE", `${label} hasn't been checked for a while, so its newest bookings may be missing here.`);
     case "BROKEN":
@@ -49,7 +53,7 @@ function inboundSide({ label, inbound, counts, paused }) {
     case "NEEDS_ATTENTION":
       return item("fix", "NEEDS_ATTENTION", reason || `Something in your ${label} calendar needs a look.`);
     default:
-      return item("check", "UNKNOWN", `We couldn't tell if your ${label} calendar is working. Open Calendar sync to check.`);
+      return item("check", "UNKNOWN", `We couldn't tell if your ${label} calendar is working. Open calendar sync to check.`);
   }
 }
 
@@ -73,20 +77,20 @@ function outboundSide({ label, outbound, exp, now }) {
       // does not keep this alive: 12 h without a request turns it into QUIET.
       const said = time(exp.hostConfirmedAt);
       const served = time(exp.lastServedAt);
-      if (said !== null && served !== null && served >= said) return item("ok", "UNVERIFIED", `Your Majestic link is being requested, but ${label} doesn't say who is asking, so we can't be fully sure.`);
-      return item("check", "OPENED", `Your Majestic link was opened, but not by ${label}. Check it is saved there.`);
+      if (said !== null && served !== null && served >= said) return item("ok", "UNVERIFIED", `Your Majestic link is being read, but we can't tell if it is ${label}, so we can't be fully sure.`);
+      return item("check", "OPENED", `Something opened your Majestic link, but we can't tell it was ${label}. Check it is saved there.`);
     }
     case "QUIET":
       return item("check", "QUIET", `${label} hasn't picked up your Majestic link lately. Check it is still saved there.`);
     default:
-      return item("check", "UNKNOWN", `We couldn't tell if ${label} picks up your Majestic link. Open Calendar sync to check.`);
+      return item("check", "UNKNOWN", `We couldn't tell if ${label} picks up your Majestic link. Open calendar sync to check.`);
   }
 }
 
 // inbound / outbound: { state, reason? } exactly as connections.states() returns them.
 function attentionOf({ label, inbound, outbound, counts = {}, conn = {}, paused = false, now = new Date() }) {
   const exp = (conn && conn.export) || {};
-  const a = inboundSide({ label, inbound, counts, paused });
+  const a = inboundSide({ label, inbound, counts, paused, conn, now });
   const b = outboundSide({ label, outbound, exp, now });
   const worst = rank(b.level) > rank(a.level) ? b : a;
   if (worst.level !== "ok") return { ...worst, verified: false };

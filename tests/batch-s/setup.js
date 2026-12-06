@@ -57,6 +57,10 @@ async function start() {
     INVOICE_PDF_DISABLED: "1",
     BOOKING_HOLD_MINUTES: "30",
     OPS_FLAG_CACHE_MS: "0",
+    // the platform email switch is read from the database on every send
+    EMAIL_CONTROL_CACHE_MS: "0",
+    // the API request log is off unless a test turns it on (request-log.test.js; the full suite also runs once with it on)
+    REQUEST_LOG: process.env.REQUEST_LOG || "off",
     // The in-process catalogue cache (utils/httpCache.js memoryCache) would
     // answer reads across the direct database writes these suites make;
     // memory-cache.test.js turns it on for itself.

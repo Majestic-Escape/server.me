@@ -119,6 +119,9 @@ const adminKeys = () => adminEmails().map((e) => `admin:${e}`);
 // Builds the invoice + guest-list PDFs (unchanged pipeline) and returns the
 // attachment arrays plus a cleanup function.
 async function buildAttachments(booking, payment) {
+  // Platform emails switched off (services/emailControl.js): these mails are dropped, so two headless-Chromium
+  // renders per booking would be pure waste of CPU and memory.
+  if (!(await require("./emailControl").getState()).enabled) return { invoiceAttachment: [], guestListOnlyAttachment: [], cleanup: async () => {} };
   const tax = calTax(booking).toLocaleString();
   const invoiceHtml = generateInvoiceHTML(booking, payment, tax);
   const guestListHtml = generateBookingGuestListHTML(booking);

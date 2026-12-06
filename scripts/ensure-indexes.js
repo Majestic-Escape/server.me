@@ -27,6 +27,10 @@ const mongoose = require("mongoose");
 const KycLogs = require("../models/KycLogs");
 const AdminAuditLog = require("../models/AdminAuditLog");
 const ListingProperty = require("../models/ListingProperty");
+// the admin logs (docs/admin-logs.md): their TTL indexes keep them from filling the database
+const EmailLog = require("../models/EmailLog");
+const ApiRequestLog = require("../models/ApiRequestLog");
+const WebhookLog = require("../models/WebhookLog");
 
 const args = process.argv.slice(2);
 const has = (f) => args.includes(f);
@@ -54,10 +58,12 @@ async function ensureIndexes({ dryRun = false, explain = false, log = console.lo
     await KycLogs.createIndexes();
     await AdminAuditLog.createIndexes();
     await ListingProperty.createIndexes(); // Batch P: {status,createdAt}, {host}, {hostEmail}
+    // (the API also does this on boot, and applies a changed lifetime: services/opsLog.js ensureIndexes)
+    await Promise.all([EmailLog, ApiRequestLog, WebhookLog].map((Model) => Model.createIndexes()));
     report.createMs = Date.now() - started;
     log(`[indexes] createIndexes() done in ${report.createMs} ms`);
   }
-  for (const Model of [KycLogs, AdminAuditLog, ListingProperty]) {
+  for (const Model of [KycLogs, AdminAuditLog, ListingProperty, EmailLog, ApiRequestLog, WebhookLog]) {
     // a collection that has never been written has no indexes to list (dry runs on a fresh DB)
     const names = (await Model.collection.indexes().catch((err) => (/ns does not exist/.test(err.message) ? [] : Promise.reject(err)))).map((i) => `${i.name} ${JSON.stringify(i.key)}`);
     report.indexes[Model.collection.collectionName] = names;

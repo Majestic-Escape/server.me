@@ -17,6 +17,7 @@ const { isPaidGuestBooking } = require("./bookingEntitlement");
 const refunds = require("../services/refunds");
 const cancellationPolicy = require("../services/cancellationPolicy");
 const { publicRefund } = require("../services/bookingClosure");
+const { bookingTimeline } = require("../services/bookingTimeline");
 
 function plain(v) {
   if (!v) return v;
@@ -92,6 +93,9 @@ function bookingForActor(booking, actor) {
     // what happened to the money, in one shape (services/refunds.js)
     if (isGuest) out.refund = publicRefund(refunds.view(p));
   }
+  // The guest's own stay as a timeline (services/bookingTimeline.js), read from the
+  // payment as stored (before the refund bookkeeping above is trimmed).
+  if (isGuest && b.action !== "host") out.timeline = bookingTimeline(b, b.payment, new Date());
   // The last moment cancelling is refunded in full (the published policy,
   // services/cancellationPolicy.js), so a screen never has to guess it.
   if (isGuest && b.status === "confirmed" && b.paymentStatus === "paid" && isPopulated(b.propertyId)) {

@@ -92,11 +92,16 @@ async function setOnlyHere({ listing, actorId, onlyHere, now = new Date() }) {
   // The evidence contradicts the statement: a named site read this stay's Majestic link (a disconnected
   // site whose link is still on, or an old Majestic-only feed) within two days. Stopping the link is the way out.
   const reader = await ExternalCalendar.findOne({ propertyId: listing._id, secret: { $type: "string" }, "export.lastServedAgent": { $in: OTHER_SITES }, "export.lastServedAt": { $gte: new Date(now.getTime() - STILL_READING_MS) } })
-    .select("export.lastServedAgent")
+    .select("kind export.lastServedAgent")
     .lean();
   if (reader) {
     const site = reader.export.lastServedAgent;
-    throw new connections.ConnError(409, "LINK_IN_USE", `${site} was still reading your Majestic calendar link in the last two days, so this stay may still be listed there. Connect ${site}, or stop its Majestic link first if you no longer list the stay there.`);
+    // the way out differs: a disconnected site's link has a "Stop link" button; an older Majestic-only feed is removed in the other site
+    const message =
+      reader.kind === "export"
+        ? `${site} was still reading your older Majestic calendar link in the last two days, so this stay may still be listed there. Connect ${site} so its calendar is synced, or remove the older link from ${site} first if you no longer list the stay there.`
+        : `${site} was still reading your Majestic calendar link in the last two days, so this stay may still be listed there. Connect ${site} again, or stop its Majestic link first if you no longer list the stay there.`;
+    throw new connections.ConnError(409, "LINK_IN_USE", message);
   }
   try {
     // $setOnInsert: asking again keeps the first answer and its time.

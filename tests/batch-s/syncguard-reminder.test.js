@@ -390,7 +390,8 @@ test("only-here is refused while a site is still reading the stay's Majestic lin
   assert.strictEqual(blocked.status, 409, JSON.stringify(blocked.body));
   assert.strictEqual(blocked.body.code, "LINK_IN_USE");
   assert.match(blocked.body.message, /Airbnb/);
-  assert.ok(!/—/.test(blocked.body.message));
+  assert.match(blocked.body.message, /stop its Majestic link first/, "a disconnected site's link has a Stop link button");
+  assert.ok(!/\u2014/.test(blocked.body.message));
   assert.strictEqual(await CalendarSyncAck.countDocuments({ _id: l._id }), 0, "nothing was written");
   for (const [agent, age] of [["Other", 2 * HOUR], ["Google Calendar", 2 * HOUR], ["Calendar app", 2 * HOUR], ["Airbnb", 49 * HOUR]]) {
     await setExport(id, { lastServedAt: ago(age), lastServedAgent: agent });
@@ -408,6 +409,8 @@ test("only-here is refused while a site is still reading the stay's Majestic lin
   const legacyBlocked = await onlyHere(h, legacy, { onlyHere: true });
   assert.strictEqual(legacyBlocked.status, 409);
   assert.match(legacyBlocked.body.message, /Agoda/);
+  assert.match(legacyBlocked.body.message, /remove the older link from Agoda/, "an older feed has no Stop button: it is removed in the other site");
+  assert.ok(!/\u2014/.test(legacyBlocked.body.message));
   // the same old feed that nobody has requested (or only a calendar app did) is no evidence, and is never listed as a connection
   const quiet = await H.makeListing(h.user);
   await ExternalCalendar.collection.insertOne({ propertyId: quiet._id, kind: "export", secret: crypto.randomBytes(16).toString("hex"), canonical: true, export: { lastServedAgent: null }, createdAt: new Date() });

@@ -27,11 +27,12 @@ function refundSteps(b, payment) {
   if (view) {
     const amount = (Number(view.amountPaise) || 0) / 100;
     const refundId = view.refundId || null;
+    const words = { speed: view.speed || null, method: view.method || null, ...refunds.etaFor(view.speed, view.method) };
     if (view.status === "owed") return [{ key: "refund_delayed", state: "problem", at: dateOrNull(view.owedAt), amount }];
     if (view.status === "dismissed") return [{ key: "refund_settled", state: "done", at: dateOrNull(view.processedAt), amount }];
-    const started = { key: "refund_started", state: "done", at: dateOrNull(payment.refundedAt), amount, refundId };
-    if (view.status === "pending") return [started, { key: "refund_completed", state: "current", at: null, amount, refundId }];
-    if (view.status === "processed") return [started, { key: "refund_completed", state: "done", at: dateOrNull(view.processedAt), amount, refundId }];
+    const started = { key: "refund_started", state: "done", at: dateOrNull(payment.refundedAt), amount, refundId, ...words };
+    if (view.status === "pending") return [started, { key: "refund_completed", state: "current", at: null, amount, refundId, ...words }];
+    if (view.status === "processed") return [started, { key: "refund_completed", state: "done", at: dateOrNull(view.processedAt), amount, refundId, ...words }];
   }
   if (b.paymentStatus === "refunded") {
     return [{ key: "refund_completed", state: "done", at: null, amount: b.refundAmount != null ? Number(b.refundAmount) : null, refundId: null }];

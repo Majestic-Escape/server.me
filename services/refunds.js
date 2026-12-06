@@ -39,6 +39,35 @@ const backoff = (attempts) => BACKOFF_MS[Math.min(Math.max(attempts, 1), BACKOFF
 const gatewayMessage = (err) => String((err && err.error && (err.error.description || err.error.reason)) || (err && err.message) || "unknown error").slice(0, 300);
 const OVER_REFUND = /exceed|greater than|fully refunded|already been refunded/i;
 
+// The speed asked for (Razorpay, pricing page 2026-12): "normal" is free and takes 5 to 7 working days;
+// "optimum" is instant where the bank supports it (UPI, netbanking) and costs a small flat fee per instant refund
+// (Rs 7.99 up to Rs 1,000, Rs 11.99 up to Rs 25,000, Rs 14.99 above; the fee comes back if it falls back to normal),
+// otherwise normal. The Razorpay account's own default is also "Instant Refund".
+// REFUND_SPEED sets it for every refund; REFUND_SPEED_GUEST_CANCEL overrides it for refunds the guest asked for
+// (their own cancellation or a withdrawn request), so a host cancellation can stay instant while a guest's own
+// cancellation is free. Anything else falls back to optimum, today's behaviour.
+const SPEEDS = ["optimum", "normal"];
+const GUEST_ASKED = ["guest_cancelled", "request_withdrawn"];
+function refundSpeed(reason, env = process.env) {
+  const pick = (v) => {
+    const s = String(v || "").trim().toLowerCase();
+    return SPEEDS.includes(s) ? s : null;
+  };
+  return (GUEST_ASKED.includes(reason) && pick(env.REFUND_SPEED_GUEST_CANCEL)) || pick(env.REFUND_SPEED) || "optimum";
+}
+
+// What the guest is told about when and where the money lands. `speed` is the speed Razorpay actually processed
+// the refund at ("instant" | "normal" | null when unknown: never promise minutes then); `method` is the payment
+// method the guest paid with.
+const WHERE = { upi: "to the UPI account you paid from", card: "to the card you paid with", netbanking: "to the bank account you paid from", wallet: "to your wallet" };
+function etaFor(speed, method) {
+  return {
+    where: WHERE[String(method || "").toLowerCase()] || "to your original payment method",
+    eta: speed === "instant" ? "Instant refunds usually show up within minutes." : "It usually takes 5 to 7 working days to show in your account, depending on your bank.",
+  };
+}
+const methodOf = (p) => (p && p.paymentMethod && p.paymentMethod !== "unknown" ? String(p.paymentMethod).toLowerCase() : null);
+
 function withTimeout(promise, ms, what) {
   let timer;
   return Promise.race([promise, new Promise((_, reject) => (timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms / 1000} s`)), ms)))]).finally(() => clearTimeout(timer));
@@ -51,7 +80,7 @@ function view(payment) {
   const due = payment.refundDue;
   if (!due || !due.status) {
     if (payment.status !== "refunded") return null;
-    return { status: "processed", amountPaise: payment.refundAmount ?? payment.amount, refundId: payment.refundId || null, processedAt: payment.refundedAt || null };
+    return { status: "processed", amountPaise: payment.refundAmount ?? payment.amount, refundId: payment.refundId || null, processedAt: payment.refundedAt || null, speed: null, method: methodOf(payment) };
   }
   return {
     status: due.status,
@@ -62,6 +91,8 @@ function view(payment) {
     processedAt: due.processedAt || null,
     attempts: due.attempts || 0,
     lastError: due.lastError || null,
+    speed: due.speed || null,
+    method: methodOf(payment),
   };
 }
 
@@ -134,6 +165,7 @@ async function record(claimed, token, refund, now) {
           refundAmount: amount,
           refundedAt: now,
           "refundDue.status": status,
+          "refundDue.speed": refund.speed_processed || null,
           "refundDue.lastError": null,
           "refundDue.checkedAt": now,
           ...(status === "processed" ? { "refundDue.processedAt": now } : {}),
@@ -153,7 +185,7 @@ async function record(claimed, token, refund, now) {
       res = await write();
     } catch (again) {
       console.error("[refunds] refund still not recorded; the sweep will reconcile it with Razorpay", { bookingId: String(claimed.bookingId), refundId: refund.id, error: again.message });
-      return { status, amountPaise: amount, refundId: refund.id, reason: claimed.refundDue.reason, owedAt: claimed.refundDue.owedAt, processedAt: status === "processed" ? now : null, attempts: claimed.refundDue.attempts || 0, lastError: null };
+      return { status, amountPaise: amount, refundId: refund.id, reason: claimed.refundDue.reason, owedAt: claimed.refundDue.owedAt, processedAt: status === "processed" ? now : null, attempts: claimed.refundDue.attempts || 0, lastError: null, speed: refund.speed_processed || null, method: methodOf(claimed) };
     }
   }
   // Lost the lease meanwhile (a call slower than LEASE_MS): whoever holds it now
@@ -194,7 +226,7 @@ async function settle(paymentRowId, { now = new Date() } = {}) {
           amount: claimed.refundDue.amountPaise - cov.already,
           // "optimum": instant where the guest's bank supports it (flat fee per
           // refund, paid by us), otherwise Razorpay falls back to normal on its own.
-          speed: "optimum",
+          speed: refundSpeed(claimed.refundDue.reason),
           notes: { notes_key_1: "Full Refund", reason: claimed.refundDue.reason || "" },
           receipt: `Refund No. ${claimed.bookingId}`,
         }),
@@ -233,7 +265,8 @@ async function poll(paymentRowId, { now = new Date() } = {}) {
     return view(await Payment.findById(p._id).lean());
   }
   if (r && r.status === "processed") {
-    await Payment.updateOne({ ...held(p, token), "refundDue.status": "pending" }, { $set: { "refundDue.status": "processed", "refundDue.processedAt": now, "refundDue.checkedAt": now, ...RELEASE } });
+    // the speed Razorpay finally used (an instant refund that fell back to normal says so here)
+    await Payment.updateOne({ ...held(p, token), "refundDue.status": "pending" }, { $set: { "refundDue.status": "processed", "refundDue.processedAt": now, "refundDue.checkedAt": now, "refundDue.speed": r.speed_processed || (p.refundDue && p.refundDue.speed) || null, ...RELEASE } });
   } else if (r && r.status === "failed") {
     const bounces = (p.refundDue.bounces || 0) + 1;
     const giveUp = bounces >= MAX_BOUNCES;
@@ -414,10 +447,11 @@ function refundText(refund, audience = "guest", { paid = true, unclear = false }
     return refund.status === "processed" ? `The guest has been refunded ${amount} in full.` : `The guest is being refunded ${amount} in full.`;
   }
   if (audience === "admin") return `Refund ${refund.status}: ${amount}${ref}${refund.attempts ? `, ${refund.attempts} failed attempt(s), last error: ${refund.lastError}` : ""}.`;
-  if (refund.status === "processed") return `We've refunded ${amount} to your original payment method${ref}. Most banks show it within minutes; some take up to 5 to 7 working days.`;
+  const when = etaFor(refund.speed, refund.method);
+  if (refund.status === "processed") return `We've refunded ${amount} ${when.where}${ref}. ${when.eta}`;
   if (refund.status === "pending") return `Your refund of ${amount} has been started${ref}. It usually reaches your account within 5 to 7 working days.`;
   if (refund.status === "dismissed") return `Our team has settled your refund of ${amount} with you directly.`;
   return `You're owed a full refund of ${amount}. We couldn't send it just yet, so we're retrying automatically and our team has been told. You don't need to do anything.`;
 }
 
-module.exports = { owe, settle, poll, sweep, dismiss, noteTold, view, refundText, rupees };
+module.exports = { owe, settle, poll, sweep, dismiss, noteTold, view, refundText, rupees, refundSpeed, etaFor };

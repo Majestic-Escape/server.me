@@ -67,6 +67,9 @@ async function keepNightsBlocked(closed, now) {
     });
   }
   await inventory.transferNights(closed._id, block._id, "block");
+  // a stay made before the night ledger existed (or one whose rows were lost) holds no rows to hand over:
+  // the block takes every night that is still free, so search, check-dates and checkout all see them closed
+  await inventory.ensureNightsBestEffort({ propertyId: closed.propertyId, nights, bookingId: block._id, kind: "block" });
   return block;
 }
 
@@ -194,7 +197,8 @@ async function retryClosureMails({ now = new Date(), limit = 10, stopAt = Infini
 // The guest-facing shape of a refund in API answers (rupees, no internals).
 function publicRefund(view) {
   if (!view) return null;
-  return { status: view.status, amount: (Number(view.amountPaise) || 0) / 100, refundId: view.refundId || null };
+  // speed / method / where / eta: when and where the money lands, in the words the guest is shown (services/refunds.js etaFor)
+  return { status: view.status, amount: (Number(view.amountPaise) || 0) / 100, refundId: view.refundId || null, speed: view.speed || null, method: view.method || null, ...refunds.etaFor(view.speed, view.method) };
 }
 
 // A payment that could not go to a live booking (services/payments.js

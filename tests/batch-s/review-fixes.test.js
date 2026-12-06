@@ -379,6 +379,134 @@ test("a block split that loses a race with another tap leaves no half-made block
   await everyBlockOwnsItsNights(L);
 });
 
+// The same two taps as above, in the interleavings that used to leave a block stretched back over nights it had
+// given away (the guest picker then showed an open night as blocked) or split off a block that holds no nights.
+// Block of five nights D..D+4, nights D+1 and D+3 opened: only D, D+2 and D+4 stay blocked, in every view.
+async function onlyOneAndThreeOpen(L, D) {
+  assert.deepEqual(await ledger(L), [D, plus(D, 2), plus(D, 4)]);
+  assert.deepEqual((await h.api("GET", `/booking/check-dates/${L._id}`)).body.data.sort(), [D, plus(D, 2), plus(D, 4)], "the guest picker agrees");
+  await everyBlockOwnsItsNights(L);
+}
+const dayKey = (d) => (d instanceof Date ? d.toISOString().slice(0, 10) : null);
+
+test("a tap that found its block just before another tap split it opens its night on the block that holds it now", async () => {
+  const L = await h.makeListing(HOST);
+  const D = h.day(1200);
+  assert.equal((await blockOf(L, D, plus(D, 4))).status, 201);
+  // this tap has read who owns its night (the whole block) when the other tap's whole split lands
+  const BN = BookingNight();
+  const original = BN.findOne;
+  let staged = false;
+  BN.findOne = function (filter, ...rest) {
+    const query = original.call(this, filter, ...rest);
+    if (staged || !filter || dayKey(filter.date) !== plus(D, 3)) return query;
+    staged = true;
+    const exec = query.exec;
+    query.exec = async function (...args) {
+      const row = await exec.apply(this, args);
+      const other = await open(L, plus(D, 1));
+      assert.equal(other.status, 200, JSON.stringify(other.body));
+      return row;
+    };
+    return query;
+  };
+  let r;
+  try {
+    r = await open(L, plus(D, 3));
+  } finally {
+    BN.findOne = original;
+  }
+  assert.ok(staged, "the race was staged");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  await onlyOneAndThreeOpen(L, D);
+});
+
+test("a tap whose last write comes late does not stretch its block back over the nights another tap split off", async () => {
+  const L = await h.makeListing(HOST);
+  const D = h.day(1300);
+  assert.equal((await blockOf(L, D, plus(D, 4))).status, 201);
+  // this tap has split the block and is about to release its night when the other tap's whole split lands
+  const inventory = require("../../services/inventory");
+  const original = inventory.releaseNights;
+  let staged = false;
+  inventory.releaseNights = async function (...args) {
+    if (!staged) {
+      staged = true;
+      const other = await open(L, plus(D, 1));
+      assert.equal(other.status, 200, JSON.stringify(other.body));
+    }
+    return original.apply(this, args);
+  };
+  let r;
+  try {
+    r = await open(L, plus(D, 3));
+  } finally {
+    inventory.releaseNights = original;
+  }
+  assert.ok(staged, "the race was staged");
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  await onlyOneAndThreeOpen(L, D);
+});
+
+test("a late last write cannot make the other tap split off a block that holds no nights", async () => {
+  const L = await h.makeListing(HOST);
+  const D = h.day(1400);
+  assert.equal((await blockOf(L, D, plus(D, 4))).status, 201);
+  // The order: tap A (night 3) splits and stops before it releases its night; tap B (night 1) does its whole split,
+  // release and end write and stops before its last look at the calendar; A finishes; B takes its last look.
+  const gate = () => {
+    let go;
+    const wait = new Promise((resolve, reject) => {
+      go = resolve;
+      setTimeout(() => reject(new Error("the staged order did not happen")), 20_000).unref();
+    });
+    wait.catch(() => {});
+    return { wait, go };
+  };
+  const aAtRelease = gate();
+  const bAtLastLook = gate();
+  const aDone = gate();
+  const inventory = require("../../services/inventory");
+  const BN = BookingNight();
+  const release = inventory.releaseNights;
+  const findOne = BN.findOne;
+  let released = false;
+  let looks = 0;
+  inventory.releaseNights = async function (...args) {
+    if (!released) {
+      released = true;
+      aAtRelease.go();
+      await bAtLastLook.wait;
+    }
+    return release.apply(this, args);
+  };
+  BN.findOne = function (filter, ...rest) {
+    const query = findOne.call(this, filter, ...rest);
+    if (!filter || dayKey(filter.date) !== plus(D, 1) || ++looks !== 2) return query;
+    const exec = query.exec;
+    query.exec = async function (...args) {
+      bAtLastLook.go();
+      await aDone.wait;
+      return exec.apply(this, args);
+    };
+    return query;
+  };
+  let a, b;
+  try {
+    const tapA = open(L, plus(D, 3));
+    await aAtRelease.wait;
+    const tapB = open(L, plus(D, 1));
+    a = await tapA;
+    aDone.go();
+    b = await tapB;
+  } finally {
+    inventory.releaseNights = release;
+    BN.findOne = findOne;
+  }
+  assert.deepEqual([a.status, b.status], [200, 200], JSON.stringify([a.body, b.body]));
+  await onlyOneAndThreeOpen(L, D);
+});
+
 test("a date with another time zone offset is refused rather than read as the wrong night", async () => {
   const L = await h.makeListing(HOST);
   assert.equal((await h.api("POST", `/booking/unblock-dates/${L._id}`, { token: HT, body: { selectedDate: "2027-01-10T00:00:00+05:30" } })).status, 400);

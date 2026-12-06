@@ -28,6 +28,8 @@ function stopCounting() {
 
 test.before(async () => {
   await h.start();
+  // the log indexes are created by a boot job that is not awaited: let it finish, or its createIndex calls land inside a counted request
+  await require("../../services/opsLog").ensureIndexes();
   ADMIN = await h.makeAdmin();
   AT = h.adminToken(ADMIN);
   H = await h.makeUser({ role: "host", firstName: "Cost", lastName: "Host" });

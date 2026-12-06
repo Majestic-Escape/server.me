@@ -84,6 +84,8 @@ const paymentSchema = new mongoose.Schema({
         lastError: String,
         checkedAt: Date,
         processedAt: Date,
+        // the speed Razorpay actually processed the refund at ("instant" | "normal"), so the guest is told the truth about when it lands
+        speed: String,
         alertedAt: Date,
         // the refund status the guest was last told; a later change is mailed once
         guestToldStatus: String,

@@ -11,6 +11,9 @@ const { safeFetch, normaliseUrl } = require("./safeFetch");
 const { parseIcs } = require("./icsReader");
 const engine = require("./engine");
 const health = require("./health");
+const attention = require("./attention");
+const flags = require("./flags");
+const CalendarSyncAck = require("../../models/CalendarSyncAck");
 const journal = require("./journal");
 const { hostRelease } = require("./reconcile");
 const { newToken, sha256, maskUrl, waitAtMost, utcDayNumber, DAY_MS, dayStr } = require("./util");
@@ -444,10 +447,12 @@ async function legacyImport({ listing, actorId, url: rawUrl, now = new Date() })
 }
 
 // --- reads ---------------------------------------------------------------------
-async function rowCounts(propertyId, now) {
+// Counts of imported rows by connection id, for one stay or several (the host
+// reminder reads all of a host's stays at once).
+async function rowCountsFor(propertyIds, now) {
   const today = new Date(utcDayNumber(now) * DAY_MS);
   const agg = await Booking.aggregate([
-    { $match: { propertyId: new mongoose.Types.ObjectId(String(propertyId)), source: "ical", "external.connectionId": { $exists: true }, "external.state": { $in: BLOCKING_ROWS }, checkOut: { $gt: today } } },
+    { $match: { propertyId: { $in: propertyIds.map((id) => new mongoose.Types.ObjectId(String(id))) }, source: "ical", "external.connectionId": { $exists: true }, "external.state": { $in: BLOCKING_ROWS }, checkOut: { $gt: today } } },
     {
       $group: {
         _id: "$external.connectionId",
@@ -477,16 +482,29 @@ function protection(inbound, outbound) {
   return "HEALTHY";
 }
 
-function serialize(conn, counts, req, now) {
-  const c = counts.get(String(conn._id)) || { active: 0, missing: 0, orphaned: 0, conflicts: 0, overlaps: 0, possibleOverlaps: 0, mirrors: 0, echoes: 0, nights: 0 };
+// The two directions and the overall protection of one connection, exactly as
+// the host sees them. The ONE copy of these rules: the host panel (serialize)
+// and the host-wide reminder (reminder.js) both call it.
+function states(conn, counts, now) {
+  const ex = conn.export || {};
+  const inbound = health.inbound(conn, { conflicts: counts.conflicts, overlaps: counts.overlaps }, now);
+  let outbound = health.outbound(conn, now);
+  // A replaced Majestic link: what was served before the replacement says
+  // nothing about the new link, whoever asked for the old one.
+  if (outbound.state === "ACTIVE" || outbound.state === "QUIET" || outbound.state === "OPENED") {
+    if (ex.rotatedAt && new Date(ex.lastServedAt) < new Date(ex.rotatedAt)) outbound = { state: ex.hostConfirmedAt ? "WAITING" : "NOT_CONFIRMED" };
+  }
+  return { inbound, outbound, protection: protection(inbound, outbound) };
+}
+
+const NO_ROWS = { active: 0, missing: 0, orphaned: 0, conflicts: 0, overlaps: 0, possibleOverlaps: 0, mirrors: 0, echoes: 0, nights: 0 };
+
+function serialize(conn, counts, req, now, paused = false) {
+  const c = counts.get(String(conn._id)) || NO_ROWS;
   const s = conn.sync || {};
   const ex = conn.export || {};
   const channel = conn.channel || channels.inferChannel(conn.url);
-  const inbound = health.inbound(conn, { conflicts: c.conflicts, overlaps: c.overlaps }, now);
-  let outbound = health.outbound(conn, now);
-  if (outbound.state === "ACTIVE" || outbound.state === "QUIET") {
-    if (ex.rotatedAt && new Date(ex.lastServedAt) < new Date(ex.rotatedAt)) outbound = { state: ex.hostConfirmedAt ? "WAITING" : "NOT_CONFIRMED" };
-  }
+  const { inbound, outbound, protection: overallProtection } = states(conn, c, now);
   return {
     id: String(conn._id),
     channel,
@@ -495,7 +513,9 @@ function serialize(conn, counts, req, now) {
     importUrl: conn.url ? maskUrl(conn.url) : null,
     legacy: !conn.urlHash,
     health: inbound,
-    protection: protection(inbound, outbound),
+    protection: overallProtection,
+    // What the host should do about this connection, in plain words (attention.js).
+    attention: attention.attentionOf({ label: channels.label(channel), inbound, outbound, counts: c, conn, paused, now }),
     // Commitment policy (prebook.js): a calendar that cannot be re-verified
     // at booking time stops direct bookings of this listing.
     // Restricted as soon as the last check failed: a booking re-reads this
@@ -525,17 +545,21 @@ function serialize(conn, counts, req, now) {
 }
 
 async function list({ listing, req, now = new Date() }) {
-  const [conns, counts, legacyRow, gone] = await Promise.all([
+  const [conns, counts, legacyRow, gone, paused, ack] = await Promise.all([
     activeConnections(listing._id),
-    rowCounts(listing._id, now),
+    rowCountsFor([listing._id], now),
     ExternalCalendar.findOne({ propertyId: listing._id, kind: "export", secret: { $type: "string" }, status: { $ne: "disconnected" } }).sort({ canonical: -1, _id: 1 }).lean(),
     ExternalCalendar.find({ propertyId: listing._id, kind: "import", status: "disconnected" }).select("channel name disconnectedAt secret export").lean(),
+    flags.syncPaused(),
+    CalendarSyncAck.exists({ _id: listing._id }),
   ]);
-  const connections = conns.sort((a, b) => String(a._id).localeCompare(String(b._id))).map((c) => serialize(c, counts, req, now));
+  const connections = conns.sort((a, b) => String(a._id).localeCompare(String(b._id))).map((c) => serialize(c, counts, req, now, paused));
   const rank = { HEALTHY: 0, DEGRADED: 1, ACTION_REQUIRED: 2 };
   const overall = connections.reduce((w, c) => (rank[c.protection] > rank[w] ? c.protection : w), "HEALTHY");
   return {
     overall: connections.length ? overall : "NONE",
+    // "Only on Majestic", said by the host; it only counts while nothing is connected.
+    onlyHere: connections.length === 0 && !!ack,
     disconnected: gone
       .map((g) => ({
         id: String(g._id),
@@ -622,4 +646,4 @@ async function explain({ listing, date, now = new Date() }) {
   };
 }
 
-module.exports = { ConnError, connect, update, syncNow, rotate, confirmExport, disconnect, releaseBlocks, legacyExport, legacyImport, list, revokeLegacy, explain, feedUrl, MAX_CONNECTIONS_PER_LISTING, stopExport };
+module.exports = { ConnError, connect, update, syncNow, rotate, confirmExport, disconnect, releaseBlocks, legacyExport, legacyImport, list, revokeLegacy, explain, feedUrl, MAX_CONNECTIONS_PER_LISTING, stopExport, states, rowCountsFor };

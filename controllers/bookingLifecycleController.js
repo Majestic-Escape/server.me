@@ -459,6 +459,10 @@ function changed(res, current) {
 // the booking open. `expectStatus` (optional): the status the caller's screen
 // showed; a click made on an out-of-date screen is refused, never applied to
 // the new state (the host accepted while the guest pressed "Withdraw").
+// Why a host cancels a confirmed stay (the guest sees it). Airbnb forbids asking
+// the guest to cancel instead, so "the guest asked" is not a reason here.
+const HOST_CANCEL_REASONS = ["dates_unavailable", "property_issue", "emergency", "other"];
+
 async function cancelCore({ req, res, bookingId, allowed, decide, notifyFn, label, skipNotify }) {
   const actor = await authz.resolveActor(req);
   const booking = await loadBooking(res, bookingId);
@@ -475,7 +479,16 @@ async function cancelCore({ req, res, bookingId, allowed, decide, notifyFn, labe
   const paid = booking.action !== "host" && (booking.paymentStatus === "paid" || !!booking.needsAttention);
   const decision = decide(booking, now, actor);
   if (decision.error) return fail(res, 409, decision.error.code, decision.error.message);
-  const closed = await closeBooking({ booking, nextStatus: decision.nextStatus, closedReason: decision.closedReason, refund: decision.refund && paid, by: String(actor.id), label, now });
+  // A host cancelling a confirmed stay: an optional reason the guest sees (old
+  // clients send none), and the nights stay blocked (services/bookingClosure.js).
+  const hostCancel = decision.closedReason === "host_cancelled" && booking.action !== "host";
+  const extra = {};
+  if (hostCancel) {
+    // only a known code is stored; anything else (an older client's free text) is ignored, never a refusal
+    const reason = req.body && req.body.reason;
+    if (HOST_CANCEL_REASONS.includes(reason)) extra.hostCancelReason = reason;
+  }
+  const closed = await closeBooking({ booking, nextStatus: decision.nextStatus, closedReason: decision.closedReason, refund: decision.refund && paid, by: String(actor.id), label, now, extra, blockForHost: hostCancel });
   if (!closed.ok) return changed(res, await Booking.findById(booking._id).select("status closedReason").lean());
   const updated = await Booking.findById(booking._id).populate(POPULATE);
   let mailed = !!(skipNotify && skipNotify(booking)); // nothing to tell anyone
@@ -644,7 +657,7 @@ async function openNight(block, day) {
           checkIn: after[0], checkOut: new Date(after[after.length - 1].getTime() + inventory.DAY_MS), nights: after.length,
           price: 0, subTotal: 0, currency: block.currency, status: block.status, paymentStatus: block.paymentStatus,
           guests: block.guests, adults: block.adults, children: block.children, infants: block.infants, guestData: block.guestData,
-          cancellationPolicy: block.cancellationPolicy, quote: zeroQuote(after.length), holdExpiresAt: null,
+          cancellationPolicy: block.cancellationPolicy, quote: zeroQuote(after.length), holdExpiresAt: null, blockFor: block.blockFor,
           // its nights were exported with the original block since it was made (SyncGuard echo evidence)
           createdAt: block.createdAt, updatedAt: now,
         });
@@ -687,6 +700,10 @@ exports.unblockDates = async (req, res) => {
     // (404 either way, as before: no block of yours on that night)
     if (found.taken) return fail(res, 404, "NOT_A_BLOCK", "That night is booked, not blocked by you, so it can't be opened here.");
     if (!found.block) return fail(res, 404, "NOT_BLOCKED", "That night isn't blocked.");
+    // Nights a host closed by cancelling a guest's stay stay closed; only Majestic reopens them (Airbnb's rule).
+    if (found.block.blockFor && !authz.isAdmin(actor)) {
+      return fail(res, 409, "HOST_CANCEL_BLOCK", "These nights were blocked when you cancelled a guest's stay, so they can't be reopened here. Contact Majestic support if this was a mistake.");
+    }
     let block = found.block;
     for (let round = 0; round < 3; round++) {
       const failed = await openNight(block, day);

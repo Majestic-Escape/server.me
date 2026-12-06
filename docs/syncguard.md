@@ -915,3 +915,27 @@ host/admin `release-blocks` action.
 Tests: `tests/batch-s/syncguard-started-blocks.test.js` (5); mutants
 (drop the verified check, drop the kind check, revert) each fail at least
 one test.
+
+## 27. Host reminder and health check (2026-12-06)
+
+Hosts are reminded, on every host dashboard page, to connect the other sites
+they list on until a stay is protected both ways or the host says it is
+listed nowhere else. Design, rules table, tests and rollout:
+`docs/host-calendar-reminder.md`. What it adds to SyncGuard:
+
+* `services/calendarSync/attention.js` (pure): every connection gets
+  `attention { level, code, message, verified }` (host panel data and the
+  overview share it through `connections.states()`); nothing about how dates
+  are imported, exported, blocked or released changed.
+* `GET /calendarSync/host/overview`: the signed-in host's stays in review or
+  live with their state (`SETUP`, `ONLY_HERE`, `FINISH`, `CHECK`, `WAIT`, `FIX`,
+  `PROTECTED`); never a calendar link, a Majestic link or a token.
+* `POST /calendarSync/properties/:id/only-here { onlyHere: boolean }`: the
+  host's own statement (an admin cannot make it; 409 `HAS_CONNECTIONS` while a
+  site is connected). Stored in `calendarsyncacks` (`_id` = listing id, no index to
+  create); it counts only while nothing is connected and is deleted once a site is.
+* Panel data (`GET .../connections`) gains `onlyHere` and each connection's `attention`.
+* Journal rows: `only_here_confirmed`, `only_here_cleared` (90 days, like the rest).
+
+Rollback: revert the site PR (the banner disappears; the endpoints are unused),
+then this one. The collection can stay or be dropped; nothing else reads it.

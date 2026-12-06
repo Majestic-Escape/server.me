@@ -22,6 +22,9 @@ router.get("/ics/:secret.ics", calendarsyncController.exportCalendar);
 router.get("/properties/:propertyId/connections", ...ownsListing, calendarsyncController.listConnections);
 router.post("/properties/:propertyId/connections", ...ownsListing, calendarsyncController.createConnection);
 router.get("/properties/:propertyId/explain", ...ownsListing, calendarsyncController.explain);
+// Host reminder (docs/host-calendar-reminder.md)
+router.get("/host/overview", ...auth, calendarsyncController.hostOverview);
+router.post("/properties/:propertyId/only-here", ...ownsListing, calendarsyncController.setOnlyHere);
 router.post("/properties/:propertyId/legacy-feed/revoke", ...ownsListing, calendarsyncController.revokeLegacyFeed);
 router.patch("/connections/:connectionId", ...auth, calendarsyncController.updateConnection);
 router.post("/connections/:connectionId/sync", ...auth, calendarsyncController.syncNow);
